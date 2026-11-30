@@ -10,7 +10,13 @@ import { EventBridge } from './bridge.ts';
 import { LarkCli } from './cli.ts';
 import { type PluginConfig, readConfig, statePath } from './config.ts';
 import { PLUGIN_LABEL } from './constants.ts';
+import { larkMessageIdOf } from './message.ts';
 import { readActiveTasks, resolveTask } from './notify-tasks.ts';
+import {
+  createLarkReactionClient,
+  MessageReactionTracker,
+  type TurnEndOutcome,
+} from './reactions.ts';
 import { installReminderGuard } from './reminder.ts';
 import { type ConnectionLike, registerRoutes, type WebServerLike } from './routes.ts';
 import { SessionManager } from './sessions.ts';
@@ -38,6 +44,11 @@ export function apply(ctx: Context, config?: unknown): void {
 
   const store = new StateStore(statePath());
   const cli = new LarkCli();
+  const reactions = new MessageReactionTracker({
+    client: createLarkReactionClient(() => cli),
+    logger: ctx.logger,
+  });
+  ctx.effect(() => () => reactions.dispose(), `${PLUGIN_LABEL}: message reactions`);
   let lastStage = '';
 
   const sessions = new SessionManager({
@@ -88,6 +99,7 @@ export function apply(ctx: Context, config?: unknown): void {
     store,
     sessions,
     logger: ctx.logger,
+    reactions,
   });
 
   reconcile = async (): Promise<void> => {
@@ -108,11 +120,68 @@ export function apply(ctx: Context, config?: unknown): void {
     getOwner: () => auth.current.ownerOpenId,
     resolveTask: (taskId) => resolveTask(taskId),
     isBridgeAgent,
+    onDelivered: (sessionId) => reactions.onReplied(sessionId),
   });
   const unregisterTool = ctx.tools.register(notifyTool, {
     when: ({ agent }) => isBridgeAgent(agent),
   });
   ctx.effect(() => () => unregisterTool(), `${PLUGIN_LABEL}: notify tool`);
+
+  const DISPATCH_TOOLS = new Set(['session_create', 'session_send']);
+  ctx.on('agent/pre-step', async ({ agent }, next) => {
+    const decision = await next();
+    if (decision.kind === 'reject') return decision;
+    const sessionId = agent.session?.id;
+    if (typeof sessionId !== 'string' || sessionId === '') return decision;
+    for (const message of decision.messages) {
+      const messageId = larkMessageIdOf(message);
+      if (messageId !== undefined) reactions.onProcessing(messageId, sessionId);
+    }
+    return decision;
+  });
+
+  ctx.on('tools/post-execute', (exec, result, next) => {
+    if (!result.isError && DISPATCH_TOOLS.has(exec.name)) {
+      const sessionId = exec.agent?.session?.id;
+      if (typeof sessionId === 'string' && sessionId !== '') {
+        reactions.onDispatched(sessionId);
+      }
+    }
+    return next();
+  });
+
+  ctx.on('session/event', (session, event) => {
+    const sessionId = session.id;
+    if (typeof sessionId !== 'string' || sessionId === '') return;
+    const record = event as { readonly type?: unknown; readonly data?: unknown };
+    const data =
+      typeof record.data === 'object' && record.data !== null
+        ? (record.data as Record<string, unknown>)
+        : undefined;
+    if (record.type === 'turn/start') {
+      reactions.onTurnStart(sessionId);
+      return;
+    }
+    if (record.type !== 'turn/end') return;
+    const reason =
+      typeof data?.reason === 'object' && data.reason !== null
+        ? (data.reason as Record<string, unknown>)
+        : undefined;
+    const kind = typeof reason?.kind === 'string' ? reason.kind : '';
+    const outcome: TurnEndOutcome =
+      kind === 'completed' ? 'completed' : kind === 'error' ? 'error' : 'aborted';
+    reactions.onTurnEnd(sessionId, outcome);
+  });
+
+  ctx.on('workspace/session-archived', (payload) => {
+    const sessionId =
+      typeof payload === 'object' && payload !== null
+        ? (payload as { readonly sessionId?: unknown }).sessionId
+        : undefined;
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      reactions.onSessionArchived(sessionId);
+    }
+  });
 
   let disposeRoutes: (() => void) | undefined;
   const webServer = ctx.get('webServer') as WebServerLike | undefined;

@@ -48,6 +48,8 @@ export interface NotifyDeps {
 export interface NotifyToolDeps extends NotifyDeps {
   /** 判断 agent 所在的会话是否是桥接会话。 */
   readonly isBridgeAgent: (agent: Agent) => Promise<boolean>;
+  /** 通知成功送达后回调。 */
+  readonly onDelivered?: (sessionId: string) => void;
 }
 
 /** 参数 schema：`text` 必填，其余可选。 */
@@ -364,7 +366,12 @@ export function buildNotifyTool(deps: NotifyToolDeps): ToolDefinition {
       if (!(await isAvailable(deps, exec.agent))) return notBridgeSession();
       try {
         const workspace = exec.agent?.session.header?.cwd ?? process.cwd();
-        return await sendNotification(deps, args, workspace);
+        const result = await sendNotification(deps, args, workspace);
+        const sessionId = exec.agent?.session?.id;
+        if (result.ok && typeof sessionId === 'string' && sessionId !== '') {
+          deps.onDelivered?.(sessionId);
+        }
+        return result;
       } catch (error) {
         if (error instanceof BridgeError) return failure(error.code, error.message);
         return failure('send-failed', describeError(error));

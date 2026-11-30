@@ -8,6 +8,7 @@ import type { LarkCli } from './cli.ts';
 import { killChildTree } from './cli.ts';
 import { MESSAGE_WINDOW_MS, RESTART_MAX_MS, RESTART_MIN_MS } from './constants.ts';
 import { formatQuote, type QuotedMessage, readQuoted } from './quote.ts';
+import type { MessageReactionTracker } from './reactions.ts';
 import type { SessionManager } from './sessions.ts';
 import type { StateStore } from './state.ts';
 import {
@@ -51,6 +52,7 @@ export interface BridgeDeps {
   readonly logger: BridgeLogger;
   /** 静默窗口毫秒数；省略时用 `MESSAGE_WINDOW_MS`。 */
   readonly messageWindowMs?: number;
+  readonly reactions?: MessageReactionTracker;
 }
 
 /** 等待注入的一条飞书消息。 */
@@ -158,6 +160,9 @@ export class EventBridge {
       this.deps.logger.warn(
         `lark-bridge: dropped ${this.queue.length} queued message(s) [${describeQueue(this.queue)}] on stop`,
       );
+      for (const item of this.queue) {
+        this.deps.reactions?.onCancelled(item.id);
+      }
       this.queue.length = 0;
     }
     const child = this.child;
@@ -271,6 +276,7 @@ export class EventBridge {
       );
       return false;
     }
+    this.deps.reactions?.onReceived(id);
     this.pendingReads += 1;
     this.touchWindow();
     let quote: QuotedMessage | undefined;
@@ -349,11 +355,20 @@ export class EventBridge {
         .join('\n');
       const ids = describeQueue(batch);
       try {
-        const result = await this.deps.sessions.inject(text);
+        const result = await this.deps.sessions.inject(
+          text,
+          batch.length === 1 ? batch[0]?.id : undefined,
+        );
+        for (const item of batch) {
+          this.deps.reactions?.onQueued(item.id, result.sessionId);
+        }
         this.deps.logger.info(
           `lark-bridge: delivered ${batch.length} message(s) [${ids}] to session ${result.sessionId} (created=${String(result.created)})`,
         );
       } catch (error) {
+        for (const item of batch) {
+          this.deps.reactions?.onFailed(item.id);
+        }
         this.deps.logger.warn(
           `lark-bridge: failed ${batch.length} message(s) [${ids}]: ${describeError(error)}`,
         );

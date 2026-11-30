@@ -15,7 +15,7 @@ import type { Workspace, WorkspaceRegistry } from '@deepseek-ai/dsh-workspace';
 import { modelSelectionOf, type PluginConfig, presetOf } from './config.ts';
 import { SESSION_TITLE } from './constants.ts';
 import { BridgeError } from './errors.ts';
-import { isLarkMessage, LARK_SOURCE } from './message.ts';
+import { isLarkMessage, larkSource } from './message.ts';
 import type { StateStore } from './state.ts';
 import { type SteeringAgent, settleSteering } from './steering.ts';
 import { describeError } from './utils.ts';
@@ -396,7 +396,7 @@ export class SessionManager {
    * @param block - 已格式化的 `<lark-message>` 块。
    * @returns 注入目标与会话是否新建。
    */
-  async inject(block: string): Promise<InjectionResult> {
+  async inject(block: string, messageId?: string): Promise<InjectionResult> {
     try {
       const config = this.deps.getConfig();
       if (config.workspaceRoot === '') {
@@ -412,7 +412,7 @@ export class SessionManager {
       }
       const message = createUserMessage({
         content: [{ type: 'text', text: block }],
-        source: LARK_SOURCE,
+        source: larkSource(messageId),
       });
       if (this.deliver(agent, message) !== 'followup') {
         await settleSteering(agent as SteeringAgent, message, {
