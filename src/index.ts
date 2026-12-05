@@ -12,6 +12,7 @@ import { type PluginConfig, readConfig, statePath } from './config.ts';
 import { PLUGIN_LABEL } from './constants.ts';
 import { larkMessageIdOf } from './message.ts';
 import { readActiveTasks, resolveTask } from './notify-tasks.ts';
+import { LOG_RETENTION_DAYS, logDirForWorkspace, ObservabilityLogger } from './observability.ts';
 import {
   createLarkReactionClient,
   MessageReactionTracker,
@@ -43,10 +44,39 @@ export function apply(ctx: Context, config?: unknown): void {
   ctx.logger.info(`[${PLUGIN_LABEL}] apply`);
 
   const store = new StateStore(statePath());
+  const initialLogDir = logDirForWorkspace(current.workspaceRoot);
+  const observability = new ObservabilityLogger({
+    ...(initialLogDir === undefined ? {} : { logDir: initialLogDir }),
+    isDispatchSession: (sessionId) => store.current.sessionId === sessionId,
+  });
+  void store.load().then((state) => {
+    if (state.sessionId !== null) observability.markDispatchSession(state.sessionId);
+  });
+  ctx.effect(
+    () => observability.attachCordisLogger(ctx.logger),
+    `${PLUGIN_LABEL}: observability logger`,
+  );
+  ctx.effect(() => () => observability.dispose(), `${PLUGIN_LABEL}: observability`);
+  if (observability.currentLogDir !== undefined) {
+    observability.emit({
+      level: 'info',
+      source: 'system',
+      event: 'system.boot',
+      ok: true,
+      data: {
+        node: process.version,
+        logDir: observability.currentLogDir,
+        retentionDays: LOG_RETENTION_DAYS,
+        workspaceRoot: current.workspaceRoot,
+      },
+    });
+  }
+
   const cli = new LarkCli();
   const reactions = new MessageReactionTracker({
     client: createLarkReactionClient(() => cli),
     logger: ctx.logger,
+    onEvent: (event) => observability.recordReactionEvent(event),
   });
   ctx.effect(() => () => reactions.dispose(), `${PLUGIN_LABEL}: message reactions`);
   let lastStage = '';
@@ -86,6 +116,12 @@ export function apply(ctx: Context, config?: unknown): void {
       if (state !== lastStage) {
         lastStage = state;
         ctx.logger.info(`[${PLUGIN_LABEL}] auth state: ${state}`);
+        observability.emit({
+          level: 'info',
+          source: 'bridge',
+          event: 'auth.state',
+          data: { state, ready: snapshot.ready },
+        });
       }
       if (!snapshot.ready) bridge.stop();
       void reconcile();
@@ -100,6 +136,7 @@ export function apply(ctx: Context, config?: unknown): void {
     sessions,
     logger: ctx.logger,
     reactions,
+    onEvent: (event) => observability.recordBridgeEvent(event),
   });
 
   reconcile = async (): Promise<void> => {
@@ -153,6 +190,7 @@ export function apply(ctx: Context, config?: unknown): void {
   ctx.on('session/event', (session, event) => {
     const sessionId = session.id;
     if (typeof sessionId !== 'string' || sessionId === '') return;
+    observability.recordSessionEvent(sessionId, event);
     const record = event as { readonly type?: unknown; readonly data?: unknown };
     const data =
       typeof record.data === 'object' && record.data !== null
@@ -179,6 +217,7 @@ export function apply(ctx: Context, config?: unknown): void {
         ? (payload as { readonly sessionId?: unknown }).sessionId
         : undefined;
     if (typeof sessionId === 'string' && sessionId !== '') {
+      observability.recordSessionArchived(sessionId);
       reactions.onSessionArchived(sessionId);
     }
   });
@@ -223,6 +262,7 @@ export function apply(ctx: Context, config?: unknown): void {
     try {
       const next = readConfig(config);
       current = next;
+      observability.setLogDir(logDirForWorkspace(next.workspaceRoot));
       selection.reset();
       void reconcile();
       ctx.logger.info(`[${PLUGIN_LABEL}] config updated`);

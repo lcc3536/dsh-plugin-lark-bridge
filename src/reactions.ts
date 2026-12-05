@@ -96,6 +96,43 @@ export type StateChangeListener = (
   prev: MessageState | undefined,
 ) => void;
 
+/** 结构化表情追踪事件。 */
+export type ReactionEvent =
+  | {
+      readonly type: 'state';
+      readonly messageId: string;
+      readonly from: MessageState | 'NONE';
+      readonly to: MessageState;
+      readonly emoji: string;
+      readonly sessionId?: string;
+    }
+  | {
+      readonly type: 'marked';
+      readonly mark: 'replied' | 'dispatched';
+      readonly sessionId: string;
+      readonly messageIds: readonly string[];
+    }
+  | {
+      readonly type: 'synced';
+      readonly messageId: string;
+      readonly state: MessageState;
+      readonly emoji: string;
+      readonly durationMs: number;
+      readonly addId?: string;
+      readonly delId?: string;
+    }
+  | {
+      readonly type: 'failed';
+      readonly op: 'add' | 'delete';
+      readonly messageId: string;
+      readonly emoji?: string;
+      readonly reactionId?: string;
+      readonly error: string;
+    };
+
+/** 结构化事件回调。 */
+export type ReactionEventListener = (event: ReactionEvent) => void;
+
 /** 追踪器构造选项。 */
 export interface MessageReactionTrackerOptions {
   readonly client: ReactionClient;
@@ -103,6 +140,7 @@ export interface MessageReactionTrackerOptions {
   /** 终态记录在内存中保留的毫秒数，默认 10 分钟。 */
   readonly retainTerminalMs?: number;
   readonly onChange?: StateChangeListener;
+  readonly onEvent?: ReactionEventListener;
 }
 
 const DEFAULT_RETAIN_TERMINAL_MS = 10 * 60 * 1000;
@@ -174,6 +212,7 @@ export class MessageReactionTracker {
   private readonly logger: ReactionLogger;
   private readonly retainTerminalMs: number;
   private readonly onChange: StateChangeListener | undefined;
+  private readonly onEvent: ReactionEventListener | undefined;
   private readonly records = new Map<string, MessageRecord>();
 
   constructor(options: MessageReactionTrackerOptions) {
@@ -181,6 +220,7 @@ export class MessageReactionTracker {
     this.logger = options.logger;
     this.retainTerminalMs = options.retainTerminalMs ?? DEFAULT_RETAIN_TERMINAL_MS;
     this.onChange = options.onChange;
+    this.onEvent = options.onEvent;
   }
 
   /** 查询一条消息当前状态；未追踪或已回收时返回 undefined。 */
@@ -258,6 +298,7 @@ export class MessageReactionTracker {
       this.logger.info?.(
         `lark-bridge: reaction mark replied at=${new Date().toISOString()} session=${sessionId} messages=[${marked.join(',')}]`,
       );
+      this.onEvent?.({ type: 'marked', mark: 'replied', sessionId, messageIds: marked });
     }
   }
 
@@ -275,6 +316,7 @@ export class MessageReactionTracker {
       this.logger.info?.(
         `lark-bridge: reaction mark dispatched at=${new Date().toISOString()} session=${sessionId} messages=[${marked.join(',')}]`,
       );
+      this.onEvent?.({ type: 'marked', mark: 'dispatched', sessionId, messageIds: marked });
     }
   }
 
@@ -345,10 +387,19 @@ export class MessageReactionTracker {
     prev: MessageState | undefined,
     next: MessageState,
   ): void {
+    const emoji = MESSAGE_STATE_EMOJIS[next];
     const sessionPart = record.sessionId === undefined ? '' : ` session=${record.sessionId}`;
     this.logger.info?.(
-      `lark-bridge: reaction state at=${new Date().toISOString()} message=${record.messageId} ${prev ?? 'NONE'}->${next} emoji=${MESSAGE_STATE_EMOJIS[next]}${sessionPart}`,
+      `lark-bridge: reaction state at=${new Date().toISOString()} message=${record.messageId} ${prev ?? 'NONE'}->${next} emoji=${emoji}${sessionPart}`,
     );
+    this.onEvent?.({
+      type: 'state',
+      messageId: record.messageId,
+      from: prev ?? 'NONE',
+      to: next,
+      emoji,
+      ...(record.sessionId === undefined ? {} : { sessionId: record.sessionId }),
+    });
   }
 
   private transition(record: MessageRecord, next: MessageState): boolean {
@@ -372,13 +423,22 @@ export class MessageReactionTracker {
           const target = record.state;
           const emoji = MESSAGE_STATE_EMOJIS[target];
           const prevReactionId = record.reactionId;
+          const syncStart = Date.now();
           let addedId: string | undefined;
           try {
             addedId = await this.client.addReaction(record.messageId, emoji);
           } catch (error) {
+            const errText = describeError(error);
             this.logger.warn(
-              `lark-bridge: failed to add reaction ${emoji} on ${record.messageId}: ${describeError(error)}`,
+              `lark-bridge: failed to add reaction ${emoji} on ${record.messageId}: ${errText}`,
             );
+            this.onEvent?.({
+              type: 'failed',
+              op: 'add',
+              messageId: record.messageId,
+              emoji,
+              error: errText,
+            });
             // 标记已尝试该目标，避免网络异常时死循环重试。
             record.syncedState = target;
             continue;
@@ -391,14 +451,32 @@ export class MessageReactionTracker {
               await this.client.deleteReaction(record.messageId, prevReactionId);
               deletedId = prevReactionId;
             } catch (error) {
+              const errText = describeError(error);
               this.logger.warn(
-                `lark-bridge: failed to delete reaction ${prevReactionId} on ${record.messageId}: ${describeError(error)}`,
+                `lark-bridge: failed to delete reaction ${prevReactionId} on ${record.messageId}: ${errText}`,
               );
+              this.onEvent?.({
+                type: 'failed',
+                op: 'delete',
+                messageId: record.messageId,
+                reactionId: prevReactionId,
+                error: errText,
+              });
             }
           }
+          const durationMs = Math.max(0, Date.now() - syncStart);
           this.logger.info?.(
             `lark-bridge: reaction synced at=${new Date().toISOString()} message=${record.messageId} state=${target} add=${emoji}(${addedId ?? 'none'})${deletedId === undefined ? '' : ` del=${deletedId}`}`,
           );
+          this.onEvent?.({
+            type: 'synced',
+            messageId: record.messageId,
+            state: target,
+            emoji,
+            durationMs,
+            ...(addedId === undefined ? {} : { addId: addedId }),
+            ...(deletedId === undefined ? {} : { delId: deletedId }),
+          });
         }
       } finally {
         record.syncing = false;

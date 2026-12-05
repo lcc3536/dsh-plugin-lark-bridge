@@ -41,6 +41,33 @@ export interface BridgeLogger {
   warn(message: string): void;
 }
 
+/** 结构化事件桥观测事件。 */
+export type BridgeEvent =
+  | { readonly type: 'consumer.started' }
+  | { readonly type: 'consumer.exited'; readonly reason: string }
+  | { readonly type: 'consumer.restarting'; readonly delayMs: number }
+  | { readonly type: 'consumer.stderr'; readonly text: string }
+  | { readonly type: 'msg.dropped'; readonly messageId: string; readonly reason: string }
+  | {
+      readonly type: 'msg.filtered';
+      readonly messageId: string;
+      readonly createdAt: number;
+      readonly receivedAt: number;
+      readonly listenerStartAt: number;
+    }
+  | {
+      readonly type: 'msg.delivered';
+      readonly messageId: string;
+      readonly sessionId: string;
+      readonly created: boolean;
+      readonly createdAt: number;
+      readonly receivedAt: number;
+    }
+  | { readonly type: 'msg.failed'; readonly messageId: string; readonly error: string };
+
+/** 结构化观测回调。 */
+export type BridgeEventListener = (event: BridgeEvent) => void;
+
 /** EventBridge 的依赖。 */
 export interface BridgeDeps {
   readonly getCli: () => LarkCli;
@@ -53,6 +80,7 @@ export interface BridgeDeps {
   /** 静默窗口毫秒数；省略时用 `MESSAGE_WINDOW_MS`。 */
   readonly messageWindowMs?: number;
   readonly reactions?: MessageReactionTracker;
+  readonly onEvent?: BridgeEventListener;
 }
 
 /** 等待注入的一条飞书消息。 */
@@ -211,6 +239,7 @@ export class EventBridge {
       return;
     }
     this.deps.logger.info('lark-bridge: event consumer started');
+    this.deps.onEvent?.({ type: 'consumer.started' });
     const lines = createInterface({ input: stdout });
     lines.on('line', (line) => {
       const text = line.trim();
@@ -227,7 +256,11 @@ export class EventBridge {
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8').trim();
-      if (text !== '') this.deps.logger.warn(`lark-bridge: consumer stderr: ${text.slice(0, 500)}`);
+      if (text !== '') {
+        const snippet = text.slice(0, 500);
+        this.deps.logger.warn(`lark-bridge: consumer stderr: ${snippet}`);
+        this.deps.onEvent?.({ type: 'consumer.stderr', text: snippet });
+      }
     });
     let finished = false;
     const finish = (reason: string): void => {
@@ -237,6 +270,7 @@ export class EventBridge {
       if (this.stopped) return;
       if (Date.now() - this.startedAt > 30_000) this.backoff = RESTART_MIN_MS;
       this.deps.logger.warn(`lark-bridge: event consumer exited (${reason})`);
+      this.deps.onEvent?.({ type: 'consumer.exited', reason });
       this.scheduleRestart();
     };
     child.on('error', (error) => finish(`error: ${describeError(error)}`));
@@ -249,6 +283,7 @@ export class EventBridge {
     const delay = this.backoff;
     this.backoff = Math.min(this.backoff * 2, RESTART_MAX_MS);
     this.deps.logger.info(`lark-bridge: restarting event consumer in ${delay}ms`);
+    this.deps.onEvent?.({ type: 'consumer.restarting', delayMs: delay });
     this.restartTimer = setTimeout(() => {
       this.restartTimer = undefined;
       this.spawn();
@@ -264,6 +299,7 @@ export class EventBridge {
     const owner = auth.ownerOpenId;
     if (auth.ready !== true || owner === undefined || owner === '') {
       this.deps.logger.warn(`lark-bridge: dropped ${id}: auth not ready`);
+      this.deps.onEvent?.({ type: 'msg.dropped', messageId: id, reason: 'auth not ready' });
       return false;
     }
     if (!acceptEvent(event, owner)) return false;
@@ -274,6 +310,13 @@ export class EventBridge {
       this.deps.logger.warn(
         `lark-bridge: filtered ${id} created=${formatTime(createdAt)} received=${formatTime(receivedAt)} listenerStart=${formatTime(this.startedAt)}`,
       );
+      this.deps.onEvent?.({
+        type: 'msg.filtered',
+        messageId: id,
+        createdAt,
+        receivedAt,
+        listenerStartAt: this.startedAt,
+      });
       return false;
     }
     this.deps.reactions?.onReceived(id);
@@ -361,16 +404,26 @@ export class EventBridge {
         );
         for (const item of batch) {
           this.deps.reactions?.onQueued(item.id, result.sessionId);
+          this.deps.onEvent?.({
+            type: 'msg.delivered',
+            messageId: item.id,
+            sessionId: result.sessionId,
+            created: result.created,
+            createdAt: item.createdAt,
+            receivedAt: item.receivedAt,
+          });
         }
         this.deps.logger.info(
           `lark-bridge: delivered ${batch.length} message(s) [${ids}] to session ${result.sessionId} (created=${String(result.created)})`,
         );
       } catch (error) {
+        const errText = describeError(error);
         for (const item of batch) {
           this.deps.reactions?.onFailed(item.id);
+          this.deps.onEvent?.({ type: 'msg.failed', messageId: item.id, error: errText });
         }
         this.deps.logger.warn(
-          `lark-bridge: failed ${batch.length} message(s) [${ids}]: ${describeError(error)}`,
+          `lark-bridge: failed ${batch.length} message(s) [${ids}]: ${errText}`,
         );
       }
     } finally {
