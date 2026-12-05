@@ -260,7 +260,7 @@ lark-cli 只接受相对其工作目录且不逃逸的路径，因此插件的 C
 - 只有本份报告含新的结果、里程碑、阻塞、失败或提问时，调度会话才通知用户，并按上报原文送达，只补充任务、工作区与待决问题等自己掌握的信息；长报告用 `lark_notify` 的卡片模式。
 - 任务会话轮次失败时，调度会话把任务设为 `failed`，就该次失败通知用户一次，用户要求后才重试。
 - 调度会话自行判断任务是否完成：判断完成时先询问用户，用户确认后才用 `task_end(completed)` 结束；用户要求结束或取消时直接用 `task_end(cancelled)`。结束任务后以 `session_archive` 的 `stop_activity: true` 归档该任务的会话，归档同时移除置顶。
-- `SA-调度会话` 不含 `tool-jobs`，保留 `persona`、`agent-instructions`、`time-context`、`skill-filesystem` 与压缩组。压缩组的 `compaction-basic` 设 `thresholdRatio: 0.3`，上下文压力到模型窗口 30% 时触发压缩。
+- `SA-调度会话` 不含 `tool-jobs`，保留 `persona`、`agent-instructions`、`time-context`、`skill-filesystem` 与压缩组。压缩组的 `compaction-basic` 设 `headroomTokens: 16384`、`thresholdRatio: 0.8`、`retainRatio: 0.1`、`maxTokens: 16384`、`compactionRetries: 0`。
 - 全局行与预设子行的工具叠加。`lark_notify` 来自本插件主行，其他插件的全局工具也照常可见。
 
 ## 被管理会话能力

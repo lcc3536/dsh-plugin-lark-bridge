@@ -113,7 +113,7 @@ describe('SA 预设补丁', () => {
     );
   });
 
-  it('调度预设的 compaction-basic 阈值早于标准预设，其余压缩子行相同', () => {
+  it('调度预设的 compaction-basic 使用调优后的压缩参数，其余压缩子行相同', () => {
     const dispatchChildren = asRecord(
       dispatch.plugins.find((entry) => entry.id === 'compaction') ?? {},
     ).config as Entry[];
@@ -126,7 +126,11 @@ describe('SA 预设补丁', () => {
       'tool-result-pruner',
     ]);
     expect(dispatchChildren.find((entry) => entry.id === 'compaction-basic')?.config).toEqual({
-      thresholdRatio: 0.3,
+      headroomTokens: 16384,
+      thresholdRatio: 0.8,
+      retainRatio: 0.1,
+      maxTokens: 16384,
+      compactionRetries: 0,
     });
     expect(
       standardChildren.find((entry) => entry.id === 'compaction-basic')?.config,
