@@ -7,12 +7,13 @@ import type {} from '@deepseek-ai/dsh-storage-domain';
 import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace';
 import { AuthManager, type AuthSnapshot } from './auth.ts';
 import { EventBridge } from './bridge.ts';
-import { LarkCli } from './cli.ts';
+import { LarkCli, resolveNativeLarkCli } from './cli.ts';
 import { type PluginConfig, readConfig, statePath } from './config.ts';
 import { PLUGIN_LABEL } from './constants.ts';
 import { larkMessageIdOf } from './message.ts';
 import { readActiveTasks, resolveTask } from './notify-tasks.ts';
 import { LOG_RETENTION_DAYS, logDirForWorkspace, ObservabilityLogger } from './observability.ts';
+import { createHybridReactionClient } from './openapi-reactions.ts';
 import {
   createLarkReactionClient,
   MessageReactionTracker,
@@ -73,8 +74,15 @@ export function apply(ctx: Context, config?: unknown): void {
   }
 
   const cli = new LarkCli();
+  const reactionTransport = createHybridReactionClient({
+    fallback: createLarkReactionClient(() => cli),
+    logger: ctx.logger,
+  });
+  ctx.logger.info(
+    `[${PLUGIN_LABEL}] cli=${resolveNativeLarkCli() ?? cli.command.file} reactions=${reactionTransport.mode} (${reactionTransport.detail})`,
+  );
   const reactions = new MessageReactionTracker({
-    client: createLarkReactionClient(() => cli),
+    client: reactionTransport.client,
     logger: ctx.logger,
     onEvent: (event) => observability.recordReactionEvent(event),
   });

@@ -3,6 +3,8 @@
  * 导出 LarkCli、CliError 与进程构造辅助函数。
  */
 import { type SpawnOptions, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 
 import { describeError } from './utils.ts';
 
@@ -64,16 +66,60 @@ function windowsToken(token: string): string {
   return `"${token.replace(/(\\+)$/, '$1$1')}"`;
 }
 
-/** 构造进程参数；Windows 用安全 token 或引号片段组成单一命令字符串。 */
+/** 在 Windows 上解析 `@larksuite/cli` 原生 `lark-cli.exe` 路径，跳过 `.cmd` 与 `node.exe` 套娃。 */
+export function resolveNativeLarkCli(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  existsFn: (candidate: string) => boolean = existsSync,
+): string | undefined {
+  if (platform !== 'win32') return undefined;
+  const candidates: string[] = [];
+  const appData = env['APPDATA'];
+  if (appData !== undefined && appData !== '') {
+    candidates.push(
+      path.win32.join(appData, 'npm', 'node_modules', '@larksuite', 'cli', 'bin', 'lark-cli.exe'),
+    );
+  }
+  const rawPath = env['PATH'] ?? env['Path'] ?? '';
+  for (const segment of rawPath.split(';')) {
+    const dir = segment.trim();
+    if (dir === '') continue;
+    if (existsFn(path.win32.join(dir, 'lark-cli.cmd'))) {
+      candidates.push(
+        path.win32.join(dir, 'node_modules', '@larksuite', 'cli', 'bin', 'lark-cli.exe'),
+      );
+    }
+  }
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const key = candidate.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (existsFn(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+let cachedNativeLarkCli: string | null | undefined;
+
+/** 获取缓存的原生 `lark-cli.exe` 路径，避免每次 spawn 重复 stat 磁盘。 */
+function getCachedNativeLarkCli(): string | undefined {
+  if (cachedNativeLarkCli === undefined) {
+    cachedNativeLarkCli = resolveNativeLarkCli() ?? null;
+  }
+  return cachedNativeLarkCli ?? undefined;
+}
+
+/** 构造进程参数；非 Windows 或 Windows 原生 `.exe` 直接直呼，其余 Windows 命令走单一 shell 字符串。 */
 export function createSpawnSpec(
   command: CliCommand,
   args: readonly string[],
   platform: NodeJS.Platform = process.platform,
 ): SpawnSpec {
-  const tokens = [command.file, ...command.args, ...args];
-  if (platform !== 'win32') {
+  if (platform !== 'win32' || /\.exe$/i.test(command.file)) {
     return { file: command.file, args: [...command.args, ...args], shell: false };
   }
+  const tokens = [command.file, ...command.args, ...args];
   return { file: tokens.map(windowsToken).join(' '), args: [], shell: true };
 }
 
@@ -85,7 +131,11 @@ export function createCliProcess(
   platform: NodeJS.Platform = process.platform,
   spawnFn: typeof spawn = spawn,
 ): ReturnType<typeof spawn> {
-  const spec = createSpawnSpec(command, args, platform);
+  const effectiveCommand =
+    platform === 'win32' && command.file === 'lark-cli'
+      ? { file: getCachedNativeLarkCli() ?? command.file, args: command.args }
+      : command;
+  const spec = createSpawnSpec(effectiveCommand, args, platform);
   try {
     return spec.shell
       ? spawnFn(spec.file, { ...options, shell: true })
@@ -228,7 +278,7 @@ export function parseJsonOutput(text: string): unknown {
 
 /** 面向插件的 CLI 封装。 */
 export class LarkCli {
-  /** 固定的本机命令。 */
+  /** 固定的本机命令；Windows 启动子进程时自动解析原生 `lark-cli.exe`。 */
   readonly command: CliCommand = { file: 'lark-cli', args: [] };
   private readonly runner: CliRunner;
 
