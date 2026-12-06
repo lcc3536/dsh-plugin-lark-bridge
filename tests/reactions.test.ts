@@ -53,7 +53,7 @@ describe('MESSAGE_STATE_EMOJIS & transition table', () => {
 
     expect(canTransition('QUEUED', 'RECEIVED')).toBe(false);
     expect(canTransition('PROCESSING', 'QUEUED')).toBe(false);
-    expect(canTransition('DONE', 'DISPATCHED')).toBe(false);
+    expect(canTransition('DONE', 'DISPATCHED')).toBe(true);
     expect(canTransition('DISPATCHED', 'DONE')).toBe(false);
     expect(canTransition('NO_REPLY', 'DONE')).toBe(false);
     expect(canTransition('FAILED', 'PROCESSING')).toBe(false);
@@ -65,7 +65,12 @@ describe('MessageReactionTracker', () => {
   it('rotates reactions mutually exclusively along RECEIVED -> QUEUED -> PROCESSING -> DONE', async () => {
     const { client, ops } = createFakeClient();
     const logger = { warn: vi.fn() };
-    const tracker = new MessageReactionTracker({ client, logger, retainTerminalMs: 0 });
+    const tracker = new MessageReactionTracker({
+      client,
+      logger,
+      retainTerminalMs: 0,
+      queuedSyncDelayMs: 0,
+    });
 
     tracker.onReceived('om_1');
     await tracker.flush();
@@ -75,6 +80,8 @@ describe('MessageReactionTracker', () => {
     tracker.onProcessing('om_1', 's1');
     await tracker.flush();
     tracker.onReplied('s1');
+    // onReplied transitions to DONE immediately without waiting for turn/end
+    expect(tracker.getState('om_1')).toBe('DONE');
     tracker.onTurnEnd('s1', 'completed');
     await tracker.flush();
 
@@ -97,6 +104,7 @@ describe('MessageReactionTracker', () => {
       client,
       logger: { warn: vi.fn() },
       retainTerminalMs: 0,
+      queuedSyncDelayMs: 0,
     });
 
     tracker.onReceived('om_2');
@@ -105,7 +113,9 @@ describe('MessageReactionTracker', () => {
     tracker.onTurnStart('s1');
     tracker.onProcessing('om_2', 's1');
     tracker.onReplied('s1');
+    expect(tracker.getState('om_2')).toBe('DONE');
     tracker.onDispatched('s1');
+    expect(tracker.getState('om_2')).toBe('DISPATCHED');
     tracker.onTurnEnd('s1', 'completed');
     await tracker.flush();
 
@@ -113,13 +123,14 @@ describe('MessageReactionTracker', () => {
     expect(ops).toEqual(['add:om_2:Get:r_1', 'add:om_2:GoGoGo:r_2', 'del:om_2:r_1']);
   });
 
-  it('isolates dispatched/replied flags per message across steering within the same turn', async () => {
+  it('isolates dispatched/replied flags per message across steering and across turns', async () => {
     const { client } = createFakeClient();
     const infoLogs: string[] = [];
     const tracker = new MessageReactionTracker({
       client,
       logger: { info: (msg) => infoLogs.push(msg), warn: vi.fn() },
       retainTerminalMs: 0,
+      queuedSyncDelayMs: 0,
     });
 
     // M1 enters turn and dispatches a task
@@ -137,15 +148,101 @@ describe('MessageReactionTracker', () => {
     tracker.onProcessing('om_m2', 's1');
     tracker.onReplied('s1');
 
-    // Turn ends: M1 should settle as DISPATCHED, M2 should settle as DONE (not polluted by M1)
+    // Turn ends: M1 is DISPATCHED, M2 is DONE (not polluted by M1)
     tracker.onTurnEnd('s1', 'completed');
     await tracker.flush();
 
     expect(tracker.getState('om_m1')).toBe('DISPATCHED');
     expect(tracker.getState('om_m2')).toBe('DONE');
     expect(infoLogs.some((line) => line.includes('message=om_m2 QUEUED->PROCESSING'))).toBe(true);
-    expect(infoLogs.some((line) => line.includes('om_m1->DISPATCHED'))).toBe(true);
-    expect(infoLogs.some((line) => line.includes('om_m2->DONE'))).toBe(true);
+
+    // Next turn dispatches a task: must NOT upgrade previous turn's M2 (DONE) to DISPATCHED
+    tracker.onReceived('om_m3');
+    tracker.onQueued('om_m3', 's1');
+    tracker.onTurnStart('s1');
+    tracker.onProcessing('om_m3', 's1');
+    tracker.onDispatched('s1');
+    tracker.onTurnEnd('s1', 'completed');
+    await tracker.flush();
+
+    expect(tracker.getState('om_m2')).toBe('DONE');
+    expect(tracker.getState('om_m3')).toBe('DISPATCHED');
+  });
+
+  it('skips OneSecond when PROCESSING starts within queuedSyncDelayMs and syncs it when waiting longer', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, ops } = createFakeClient();
+      const tracker = new MessageReactionTracker({
+        client,
+        logger: { warn: vi.fn() },
+        retainTerminalMs: 0,
+        queuedSyncDelayMs: 150,
+      });
+
+      // Fast path: QUEUED -> PROCESSING after 30ms skips OneSecond
+      tracker.onReceived('om_fast');
+      await tracker.flush();
+      tracker.onQueued('om_fast', 's1');
+      await vi.advanceTimersByTimeAsync(30);
+      tracker.onProcessing('om_fast', 's1');
+      await tracker.flush();
+      expect(ops.filter((op) => op.startsWith('add:om_fast:'))).toEqual([
+        'add:om_fast:Get:r_1',
+        'add:om_fast:Typing:r_2',
+      ]);
+
+      // Busy path: stays QUEUED past 150ms syncs OneSecond
+      tracker.onReceived('om_busy');
+      await tracker.flush();
+      tracker.onQueued('om_busy', 's1');
+      await vi.advanceTimersByTimeAsync(160);
+      await tracker.flush();
+      expect(ops.filter((op) => op.startsWith('add:om_busy:'))).toEqual([
+        'add:om_busy:Get:r_3',
+        'add:om_busy:OneSecond:r_4',
+      ]);
+
+      tracker.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('runs addReaction and deleteReaction concurrently during a transition', async () => {
+    let deleteStartedWhileAddPending = false;
+    let releaseAdd!: () => void;
+    let addCalls = 0;
+    const client: ReactionClient = {
+      async addReaction(_messageId, _emojiType) {
+        addCalls += 1;
+        if (addCalls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseAdd = resolve;
+          });
+        }
+        return `r_${addCalls}`;
+      },
+      async deleteReaction() {
+        if (addCalls === 2) {
+          deleteStartedWhileAddPending = true;
+          releaseAdd();
+        }
+      },
+    };
+    const tracker = new MessageReactionTracker({
+      client,
+      logger: { warn: vi.fn() },
+      retainTerminalMs: 0,
+      queuedSyncDelayMs: 0,
+    });
+
+    tracker.onReceived('om_par');
+    await tracker.flush();
+    tracker.onProcessing('om_par', 's1');
+    await tracker.flush();
+
+    expect(deleteStartedWhileAddPending).toBe(true);
   });
 
   it('settles as NO_REPLY when completed without lark_notify or dispatch', async () => {

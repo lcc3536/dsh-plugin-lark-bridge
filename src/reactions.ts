@@ -40,12 +40,12 @@ export const TERMINAL_STATES: ReadonlySet<MessageState> = new Set<MessageState>(
   'CANCELLED',
 ]);
 
-/** 合法的状态转移表；允许 RECEIVED 直接跳到 PROCESSING 以容忍同步 pre-step 竞态。 */
+/** 合法的状态转移表；允许 RECEIVED 直接跳到 PROCESSING，以及同轮内 DONE 升级为 DISPATCHED。 */
 const ALLOWED_TRANSITIONS: Readonly<Record<MessageState, ReadonlySet<MessageState>>> = {
   RECEIVED: new Set(['QUEUED', 'PROCESSING', 'FAILED', 'CANCELLED']),
   QUEUED: new Set(['PROCESSING', 'FAILED', 'CANCELLED']),
   PROCESSING: new Set(['DONE', 'DISPATCHED', 'NO_REPLY', 'FAILED', 'CANCELLED']),
-  DONE: new Set(),
+  DONE: new Set(['DISPATCHED']),
   DISPATCHED: new Set(),
   NO_REPLY: new Set(),
   FAILED: new Set(),
@@ -78,6 +78,8 @@ interface MessageRecord {
   replied: boolean;
   /** 该消息进入 PROCESSING 后是否观察到 session_create / session_send 成功。 */
   dispatched: boolean;
+  /** 该消息是否仍处于当前正在执行的会话轮次内。 */
+  activeInTurn: boolean;
   /** 最近一次已成功同步到飞书的表情状态与 reaction_id。 */
   syncedState?: MessageState | undefined;
   reactionId?: string | undefined;
@@ -85,6 +87,8 @@ interface MessageRecord {
   syncing: boolean;
   /** 当前同步循环的 Promise，供测试等待。 */
   chain: Promise<void>;
+  /** QUEUED 短防抖定时器，避免空闲会话秒进 PROCESSING 时闪现 OneSecond。 */
+  queuedSyncTimer?: NodeJS.Timeout | undefined;
   /** 终态清理定时器。 */
   cleanupTimer?: NodeJS.Timeout | undefined;
 }
@@ -139,11 +143,14 @@ export interface MessageReactionTrackerOptions {
   readonly logger: ReactionLogger;
   /** 终态记录在内存中保留的毫秒数，默认 10 分钟。 */
   readonly retainTerminalMs?: number;
+  /** QUEUED 状态延迟同步毫秒数；空闲会话秒进 PROCESSING 时跳过 OneSecond，默认 150ms。 */
+  readonly queuedSyncDelayMs?: number;
   readonly onChange?: StateChangeListener;
   readonly onEvent?: ReactionEventListener;
 }
 
 const DEFAULT_RETAIN_TERMINAL_MS = 10 * 60 * 1000;
+const DEFAULT_QUEUED_SYNC_DELAY_MS = 150;
 const REACTION_TIMEOUT_MS = 15_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -211,6 +218,7 @@ export class MessageReactionTracker {
   private readonly client: ReactionClient;
   private readonly logger: ReactionLogger;
   private readonly retainTerminalMs: number;
+  private readonly queuedSyncDelayMs: number;
   private readonly onChange: StateChangeListener | undefined;
   private readonly onEvent: ReactionEventListener | undefined;
   private readonly records = new Map<string, MessageRecord>();
@@ -219,6 +227,7 @@ export class MessageReactionTracker {
     this.client = options.client;
     this.logger = options.logger;
     this.retainTerminalMs = options.retainTerminalMs ?? DEFAULT_RETAIN_TERMINAL_MS;
+    this.queuedSyncDelayMs = Math.max(0, options.queuedSyncDelayMs ?? DEFAULT_QUEUED_SYNC_DELAY_MS);
     this.onChange = options.onChange;
     this.onEvent = options.onEvent;
   }
@@ -236,6 +245,7 @@ export class MessageReactionTracker {
       state: 'RECEIVED',
       replied: false,
       dispatched: false,
+      activeInTurn: false,
       syncing: false,
       chain: Promise.resolve(),
     };
@@ -259,6 +269,7 @@ export class MessageReactionTracker {
     const record = this.records.get(messageId);
     if (record === undefined) return false;
     record.sessionId = sessionId;
+    record.activeInTurn = true;
     return this.transition(record, 'PROCESSING');
   }
 
@@ -284,14 +295,17 @@ export class MessageReactionTracker {
     );
   }
 
-  /** 本轮成功调用了 `lark_notify`，仅标记当前处于 PROCESSING 的消息。 */
+  /** 本轮成功调用了 `lark_notify`，标记当前处于 PROCESSING 的消息并立即进入 DONE。 */
   onReplied(sessionId: string): void {
     if (sessionId === '') return;
     const marked: string[] = [];
     for (const record of this.records.values()) {
-      if (record.sessionId === sessionId && record.state === 'PROCESSING') {
+      if (record.sessionId === sessionId && record.activeInTurn && record.state === 'PROCESSING') {
         record.replied = true;
         marked.push(record.messageId);
+        if (!record.dispatched) {
+          this.transition(record, 'DONE');
+        }
       }
     }
     if (marked.length > 0) {
@@ -302,14 +316,19 @@ export class MessageReactionTracker {
     }
   }
 
-  /** 本轮成功调用了 `session_create` 或 `session_send`，仅标记当前处于 PROCESSING 的消息。 */
+  /** 本轮成功调用了 `session_create` 或 `session_send`，标记同轮内消息并立即进入 DISPATCHED。 */
   onDispatched(sessionId: string): void {
     if (sessionId === '') return;
     const marked: string[] = [];
     for (const record of this.records.values()) {
-      if (record.sessionId === sessionId && record.state === 'PROCESSING') {
+      if (
+        record.sessionId === sessionId &&
+        record.activeInTurn &&
+        (record.state === 'PROCESSING' || record.state === 'DONE')
+      ) {
         record.dispatched = true;
         marked.push(record.messageId);
+        this.transition(record, 'DISPATCHED');
       }
     }
     if (marked.length > 0) {
@@ -320,12 +339,13 @@ export class MessageReactionTracker {
     }
   }
 
-  /** 桥接会话轮次结束：按每条消息自身的产出标记与结束原因分别结算。 */
+  /** 桥接会话轮次结束：关闭本轮活跃标记，并对仍未结算的消息按结束原因收尾。 */
   onTurnEnd(sessionId: string, outcome: TurnEndOutcome): void {
     if (sessionId === '') return;
     const settled: string[] = [];
     for (const record of this.records.values()) {
       if (record.sessionId !== sessionId) continue;
+      record.activeInTurn = false;
       if (record.state === 'PROCESSING') {
         const terminal: MessageState =
           outcome === 'error'
@@ -360,6 +380,7 @@ export class MessageReactionTracker {
     if (sessionId === '') return;
     for (const record of this.records.values()) {
       if (record.sessionId !== sessionId) continue;
+      record.activeInTurn = false;
       if (record.state === 'QUEUED' || record.state === 'PROCESSING') {
         this.transition(record, 'CANCELLED');
       }
@@ -372,13 +393,21 @@ export class MessageReactionTracker {
     await Promise.all(pending);
   }
 
-  /** 释放所有清理定时器。 */
+  /** 释放所有清理与防抖定时器。 */
   dispose(): void {
     for (const record of this.records.values()) {
+      this.clearQueuedSyncTimer(record);
       if (record.cleanupTimer !== undefined) {
         clearTimeout(record.cleanupTimer);
         record.cleanupTimer = undefined;
       }
+    }
+  }
+
+  private clearQueuedSyncTimer(record: MessageRecord): void {
+    if (record.queuedSyncTimer !== undefined) {
+      clearTimeout(record.queuedSyncTimer);
+      record.queuedSyncTimer = undefined;
     }
   }
 
@@ -408,12 +437,24 @@ export class MessageReactionTracker {
     record.state = next;
     this.logState(record, prev, next);
     this.onChange?.(record.messageId, next, prev);
-    this.scheduleSync(record);
+    if (next === 'QUEUED' && this.queuedSyncDelayMs > 0) {
+      this.clearQueuedSyncTimer(record);
+      record.queuedSyncTimer = setTimeout(() => {
+        record.queuedSyncTimer = undefined;
+        if (record.state === 'QUEUED') {
+          this.scheduleSync(record);
+        }
+      }, this.queuedSyncDelayMs);
+      record.queuedSyncTimer.unref?.();
+    } else {
+      this.clearQueuedSyncTimer(record);
+      this.scheduleSync(record);
+    }
     if (TERMINAL_STATES.has(next)) this.scheduleCleanup(record);
     return true;
   }
 
-  /** 串行追赶最新目标状态；快速连续转移时自动合并中间状态。 */
+  /** 串行追赶最新目标状态；单次切换并发执行 add 与 delete，快速连续转移时自动合并中间状态。 */
   private scheduleSync(record: MessageRecord): void {
     if (record.syncing) return;
     record.syncing = true;
@@ -424,34 +465,23 @@ export class MessageReactionTracker {
           const emoji = MESSAGE_STATE_EMOJIS[target];
           const prevReactionId = record.reactionId;
           const syncStart = Date.now();
-          let addedId: string | undefined;
-          try {
-            addedId = await this.client.addReaction(record.messageId, emoji);
-          } catch (error) {
-            const errText = describeError(error);
-            this.logger.warn(
-              `lark-bridge: failed to add reaction ${emoji} on ${record.messageId}: ${errText}`,
-            );
-            this.onEvent?.({
-              type: 'failed',
-              op: 'add',
-              messageId: record.messageId,
-              emoji,
-              error: errText,
-            });
-            // 标记已尝试该目标，避免网络异常时死循环重试。
-            record.syncedState = target;
-            continue;
-          }
-          record.syncedState = target;
-          record.reactionId = addedId;
+          const addPromise = this.client.addReaction(record.messageId, emoji);
+          const deletePromise =
+            prevReactionId === undefined
+              ? undefined
+              : this.client.deleteReaction(record.messageId, prevReactionId);
+
+          const [addSettled, deleteSettled] = await Promise.allSettled([
+            addPromise,
+            deletePromise ?? Promise.resolve(undefined),
+          ]);
+
           let deletedId: string | undefined;
-          if (prevReactionId !== undefined && prevReactionId !== addedId) {
-            try {
-              await this.client.deleteReaction(record.messageId, prevReactionId);
+          if (prevReactionId !== undefined) {
+            if (deleteSettled.status === 'fulfilled') {
               deletedId = prevReactionId;
-            } catch (error) {
-              const errText = describeError(error);
+            } else {
+              const errText = describeError(deleteSettled.reason);
               this.logger.warn(
                 `lark-bridge: failed to delete reaction ${prevReactionId} on ${record.messageId}: ${errText}`,
               );
@@ -464,6 +494,30 @@ export class MessageReactionTracker {
               });
             }
           }
+
+          if (addSettled.status === 'rejected') {
+            const errText = describeError(addSettled.reason);
+            this.logger.warn(
+              `lark-bridge: failed to add reaction ${emoji} on ${record.messageId}: ${errText}`,
+            );
+            this.onEvent?.({
+              type: 'failed',
+              op: 'add',
+              messageId: record.messageId,
+              emoji,
+              error: errText,
+            });
+            if (deletedId !== undefined) {
+              record.reactionId = undefined;
+            }
+            // 标记已尝试该目标，避免网络异常时死循环重试。
+            record.syncedState = target;
+            continue;
+          }
+
+          const addedId = addSettled.value;
+          record.syncedState = target;
+          record.reactionId = addedId;
           const durationMs = Math.max(0, Date.now() - syncStart);
           this.logger.info?.(
             `lark-bridge: reaction synced at=${new Date().toISOString()} message=${record.messageId} state=${target} add=${emoji}(${addedId ?? 'none'})${deletedId === undefined ? '' : ` del=${deletedId}`}`,
