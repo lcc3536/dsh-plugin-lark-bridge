@@ -133,10 +133,11 @@ export function NotifyCard({
   taskStatus,
   t,
 }: NotifyCardProps) {
-  const { text, summary, status, highlights, attachments, taskId, taskTitle, sessionId } =
+  const { text, summary, status, highlights, table, attachments, taskId, taskTitle, sessionId } =
     node.data;
   const statusBadge = status !== undefined && status !== 'info' ? STATUS_BADGES[status] : undefined;
   const hasHighlights = highlights !== undefined && highlights.trim() !== '';
+  const hasTable = table !== undefined && table.columns.length > 0;
   const hasText = text.trim() !== '';
   const attachmentPaths = attachments ?? [];
   const [expanded, setExpanded] = useState(true);
@@ -279,7 +280,7 @@ export function NotifyCard({
           </div>
         )}
       </div>
-      {expanded && (hasHighlights || hasText) ? (
+      {expanded && (hasHighlights || hasTable || hasText) ? (
         <div className="dsh-lark-notify-body" data-text-interaction-source="">
           {hasHighlights ? (
             <div
@@ -288,6 +289,33 @@ export function NotifyCard({
               data-status={status ?? 'info'}
             >
               <MarkdownText text={highlights} labels={labels} variant="compact" />
+            </div>
+          ) : null}
+          {hasTable ? (
+            <div className="dsh-lark-notify-table-wrap" data-dsh-lark-notify-table="">
+              <table className="dsh-lark-notify-table">
+                <thead>
+                  <tr>
+                    {table.columns.map((col) => (
+                      <th key={col.key}>{col.title}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {table.rows.map((row) => (
+                    <tr key={table.columns.map((col) => String(row[col.key] ?? '')).join('\u001f')}>
+                      {table.columns.map((col) => {
+                        const cell = row[col.key];
+                        return (
+                          <td key={col.key} data-type={col.type ?? 'text'}>
+                            {cell === undefined ? '' : String(cell)}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           ) : null}
           {hasText ? <MarkdownText text={text} labels={labels} variant="compact" /> : null}

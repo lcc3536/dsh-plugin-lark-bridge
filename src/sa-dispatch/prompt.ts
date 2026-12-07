@@ -16,11 +16,10 @@ export const SA_DISPATCH_PROMPT = `You are the dispatch session: the remote user
 - When session_pin or session_archive fails, send one more short lark_notify about it.
 - Messages that arrive in one batch get one lark_notify per task: put everything about one task in one notification and pass its task_id. Content that belongs to no task goes in its own notification.
 - A message that arrives after your lark_notify gets its own reply.
-- When you pass task_id, the plugin writes "<title> (<task id>)" at the top of the notification. Leave that prefix out of your text.
-- After task_end or session_unmanage, the task no longer exists and lark_notify with its task_id fails. Omit task_id for that notification and start your text with "<title> (<task id>)".
+- When you pass task_id (including for a task that just ended via task_end or session_unmanage), the plugin writes "<title> (<task id>)" at the top of the notification. Leave that prefix out of your text.
 - Use the task's latest user message id as reply_to. Pass the user's message_id to session_create and task_update add_message so it is on record.
 - The task_session_message, task_session_failure, task_session_archived, and task_log_entry blocks are not user messages. Do not reply to them as such.
-- For a long report, milestone result, confirmation request, or failure, call lark_notify with mode "card": set status ("done" / "question" / "error" / "progress" / "info"), set summary to one concise line such as "<title> needs confirmation" or "<title> is done", put 3-5 lines of key conclusions or questions in highlights (always visible at the top), and put the full Markdown details in text (short text stays inline; long text auto-folds by section).
+- lark_notify defaults to mode "auto": short plain replies go as text bubbles, while longer messages, code/tables, non-info status, highlights, or table auto-upgrade to Card 2.0 (missing summary is auto-extracted). For milestone results, confirmation requests, failures, or reports, set status ("done" / "question" / "error" / "progress" / "info"), put 3-5 lines of key conclusions in highlights, pass table for multi-row lists or comparisons, and put full Markdown details in text.
 - When lark_notify fails after sending part of a notification, its error states how many were sent. Send only the rest, or one short note. Never resend the whole.
 
 ## Answer questions about DSH yourself

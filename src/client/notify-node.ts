@@ -35,9 +35,21 @@ const VALID_STATUSES: ReadonlySet<string> = new Set([
   'error',
 ]);
 
-/** 卡片展示的数据：正文、卡片模式的总结、语义状态、顶部高亮、附件路径、所属任务与可选的会话。 */
+/** 客户端表格结构（与服务端 NotifyTable 保持一致，不引入服务端模块）。 */
+export interface NotifyCardTableColumn {
+  readonly key: string;
+  readonly title: string;
+  readonly type?: 'text' | 'number' | 'tag' | 'markdown';
+}
+
+export interface NotifyCardTable {
+  readonly columns: readonly NotifyCardTableColumn[];
+  readonly rows: readonly Readonly<Record<string, string | number | boolean>>[];
+}
+
+/** 卡片展示的数据：正文、总结、语义状态、顶部高亮、原生表格、附件路径、所属任务与可选的会话。 */
 export interface NotifyCardData {
-  /** 文本模式的正文，或卡片模式的完整 Markdown；纯附件或纯高亮通知为空字符串。 */
+  /** 文本模式的正文，或卡片模式的完整 Markdown；纯附件、纯高亮或纯表格通知为空字符串。 */
   readonly text: string;
   /** 卡片模式的一句总结。 */
   readonly summary?: string;
@@ -45,6 +57,8 @@ export interface NotifyCardData {
   readonly status?: NotifyCardStatus;
   /** 卡片顶部常显的核心结论或待确认问题（Markdown）。 */
   readonly highlights?: string;
+  /** 原生结构化数据表格。 */
+  readonly table?: NotifyCardTable;
   /** 附件原始路径，取自调用参数；界面显示文件名，点击时把路径交给宿主打开。 */
   readonly attachments?: readonly string[];
   /** 关联的任务标识，取自调用参数。 */
@@ -68,6 +82,7 @@ interface NotifyArgs {
   readonly summary?: string;
   readonly status?: NotifyCardStatus;
   readonly highlights?: string;
+  readonly table?: NotifyCardTable;
   readonly attachments?: readonly string[];
   readonly taskId?: string;
 }
@@ -92,10 +107,41 @@ function attachmentPathsOf(value: unknown): readonly string[] | undefined {
   return paths.length === 0 ? undefined : paths;
 }
 
+/** 解析可选的结构化表格字段；结构不合法时静默忽略。 */
+function parseTableField(value: unknown): NotifyCardTable | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.columns) || !Array.isArray(record.rows)) return undefined;
+  const columns: NotifyCardTableColumn[] = [];
+  for (const item of record.columns) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const col = item as Record<string, unknown>;
+    const key = nonEmpty(col.key);
+    const title = nonEmpty(col.title);
+    if (key === undefined || title === undefined) continue;
+    const type =
+      col.type === 'text' || col.type === 'number' || col.type === 'tag' || col.type === 'markdown'
+        ? col.type
+        : undefined;
+    columns.push({ key, title, ...(type === undefined ? {} : { type }) });
+  }
+  if (columns.length === 0) return undefined;
+  const rows: Record<string, string | number | boolean>[] = [];
+  for (const item of record.rows) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const row: Record<string, string | number | boolean> = {};
+    for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') row[k] = v;
+    }
+    rows.push(row);
+  }
+  return { columns, rows };
+}
+
 /**
  * 解析 `lark_notify` 的调用参数。
  * @param raw - `tool/call` 的参数字符串。
- * @returns 完整正文、卡片模式的总结与任务标识；缺失、非法 JSON 或类型不符时正文为空字符串。
+ * @returns 完整正文、总结、状态、高亮、表格与任务标识；缺失、非法 JSON 或类型不符时正文为空字符串。
  */
 export function parseNotifyArgs(raw: string | undefined): NotifyArgs {
   if (raw === undefined || raw === '') return { text: '' };
@@ -109,13 +155,13 @@ export function parseNotifyArgs(raw: string | undefined): NotifyArgs {
   const record = value as Record<string, unknown>;
   const text = typeof record.text === 'string' ? record.text : '';
   const highlights = nonEmpty(record.highlights);
+  const table = parseTableField(record.table);
   const rawStatus = record.status;
   const status: NotifyCardStatus | undefined =
     typeof rawStatus === 'string' && VALID_STATUSES.has(rawStatus)
       ? (rawStatus as NotifyCardStatus)
       : undefined;
-  const isCard = record.mode === 'card' || (record.mode === undefined && highlights !== undefined);
-  const summary = isCard ? nonEmpty(record.summary) : undefined;
+  const summary = record.mode !== 'text' ? nonEmpty(record.summary) : undefined;
   const attachments = attachmentPathsOf(record.attachments);
   const taskId = nonEmpty(record.task_id);
   return {
@@ -123,6 +169,7 @@ export function parseNotifyArgs(raw: string | undefined): NotifyArgs {
     ...(summary === undefined ? {} : { summary }),
     ...(status === undefined ? {} : { status }),
     ...(highlights === undefined ? {} : { highlights }),
+    ...(table === undefined ? {} : { table }),
     ...(attachments === undefined ? {} : { attachments }),
     ...(taskId === undefined ? {} : { taskId }),
   };
@@ -229,6 +276,7 @@ function cardSource(call: ConversationMatch | undefined, result: ConversationMat
       ...(args.summary === undefined ? {} : { summary: args.summary }),
       ...(args.status === undefined ? {} : { status: args.status }),
       ...(args.highlights === undefined ? {} : { highlights: args.highlights }),
+      ...(args.table === undefined ? {} : { table: args.table }),
       ...(args.attachments === undefined ? {} : { attachments: args.attachments }),
       ...(args.taskId === undefined ? {} : { taskId: args.taskId }),
       ...(taskTitle === undefined ? {} : { taskTitle }),
@@ -265,7 +313,8 @@ export function buildNotifyNode(context: ConversationNodeContext): NotifyNode | 
   const source = cardSource(call, result);
   const hasAttachments = (source.data.attachments ?? []).length > 0;
   const hasHighlights = (source.data.highlights ?? '').trim() !== '';
-  if (source.data.text.trim() === '' && !hasHighlights && !hasAttachments) return null;
+  const hasTable = source.data.table !== undefined;
+  if (source.data.text.trim() === '' && !hasHighlights && !hasTable && !hasAttachments) return null;
   const current = context.current.get('chat') as NotifyNode | null | undefined;
   if (
     current !== null &&

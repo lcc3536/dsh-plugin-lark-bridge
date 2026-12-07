@@ -198,3 +198,43 @@
 .dsh-lark-notify-highlights > [data-markdown-variant="compact"] {
   color: var(--dsw-alias-label-primary);
 }
+
+.dsh-lark-notify-table-wrap {
+  margin-bottom: 8px;
+  overflow-x: auto;
+  border: 1px solid var(--dsw-alias-border-tertiary, rgba(128, 128, 128, 0.2));
+  border-radius: var(--dsw-radius-md, 6px);
+}
+
+.dsh-lark-notify-table-wrap:last-child {
+  margin-bottom: 0;
+}
+
+.dsh-lark-notify-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.dsh-lark-notify-table th,
+.dsh-lark-notify-table td {
+  padding: 5px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--dsw-alias-border-tertiary, rgba(128, 128, 128, 0.16));
+  white-space: nowrap;
+}
+
+.dsh-lark-notify-table th {
+  font-weight: 600;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.08));
+}
+
+.dsh-lark-notify-table tr:last-child td {
+  border-bottom: none;
+}
+
+.dsh-lark-notify-table td[data-type="number"] {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

@@ -6,13 +6,26 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { type Attachment, AttachmentError, resolveAttachments } from './attachments.ts';
 import type { LarkCli } from './cli.ts';
-import { MAX_MESSAGE_CHARS, NOTIFY_TOOL_NAME } from './constants.ts';
+import {
+  AUTO_CARD_MAX_TEXT_CHARS,
+  AUTO_CARD_MAX_TEXT_LINES,
+  MAX_MESSAGE_CHARS,
+  NOTIFY_TOOL_NAME,
+} from './constants.ts';
 import { BridgeError } from './errors.ts';
 import {
   buildCards,
   isNotifyStatus,
   NOTIFY_STATUSES,
   type NotifyStatus,
+  type NotifyTable,
+  type NotifyTableCell,
+  type NotifyTableColumn,
+  TABLE_COLUMN_TYPES,
+  TABLE_MAX_COLUMNS,
+  TABLE_MAX_ROWS,
+  type TableColumnType,
+  tableToMarkdown,
   titleLine,
 } from './notify-card.ts';
 import type { ResolvedTask } from './notify-tasks.ts';
@@ -58,12 +71,31 @@ export interface NotifyToolDeps extends NotifyDeps {
   readonly onDelivered?: (sessionId: string) => void;
 }
 
-/** 参数 schema：`text`、`highlights`、`attachments` 至少提供一个，其余可选。 */
+/** 表格参数的 zod schema。 */
+const NOTIFY_TABLE_SCHEMA = z.object({
+  columns: z
+    .array(
+      z.object({
+        key: z.string().describe('列字段键'),
+        title: z.string().describe('表头显示名'),
+        type: z
+          .enum(TABLE_COLUMN_TYPES)
+          .describe('列类型：text（默认）/ number / tag（自动彩色标签）/ markdown')
+          .optional(),
+      }),
+    )
+    .describe(`列定义，1–${TABLE_MAX_COLUMNS} 列`),
+  rows: z
+    .array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])))
+    .describe(`数据行，最多 ${TABLE_MAX_ROWS} 行`),
+});
+
+/** 参数 schema：`text`、`highlights`、`table`、`attachments` 至少提供一个，其余可选。 */
 export const NOTIFY_ARGS_SCHEMA = z.object({
   text: z
     .string()
     .describe(
-      '要发送给用户的 Markdown 正文；text 模式超过单条上限时插件自动改发卡片；带 highlights 或 attachments 时可省略',
+      '要发送给用户的 Markdown 正文；mode 默认 auto 时自动按长度/结构选气泡或卡片；带 highlights、table 或 attachments 时可省略',
     )
     .optional(),
   attachments: z
@@ -74,19 +106,19 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
     .optional(),
   reply_to: z.string().describe('要回复的用户消息 message_id；省略时直接发送').optional(),
   mode: z
-    .enum(['text', 'card'])
+    .enum(['auto', 'text', 'card'])
     .describe(
-      'text（默认）发送渲染 Markdown 的普通消息；card 发送卡片：summary 常显，text 短文直出、长文自动分章节折叠',
+      'auto（默认）由插件按内容形态自动路由：短文本发气泡，中长文/含代码块或表格/带状态或结构化字段自动升格卡片；text 强制普通消息；card 强制卡片',
     )
     .optional(),
   summary: z
     .string()
-    .describe('card 模式必填（仅传 highlights 时可省略）：一句总结，例如「xxx 任务需要确认」')
+    .describe('卡片顶部标题（一句话总结）；省略时插件自动从 highlights 或 text 首行提炼')
     .optional(),
   status: z
     .enum(NOTIFY_STATUSES)
     .describe(
-      '通知语义状态：info（常规）/ progress（进展）/ done（已完成）/ question（待确认）/ error（异常或阻塞）；卡片模式下自动映射顶栏颜色、图标、状态胶囊与会话列表预览',
+      '通知语义状态：info（常规）/ progress（进展）/ done（已完成）/ question（待确认）/ error（异常或阻塞）；非 info 状态自动走卡片并映射顶栏颜色、图标、状态胶囊与会话列表预览',
     )
     .optional(),
   highlights: z
@@ -95,9 +127,12 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
       '卡片顶部常显的核心结论或待确认问题（3-5 行 Markdown，不折叠）；传入且未显式指定 mode=text 时自动以卡片发送',
     )
     .optional(),
+  table: NOTIFY_TABLE_SCHEMA.describe(
+    '原生结构化数据表格（适合多任务总览、方案对比、多文件结果清单）；卡片模式渲染为飞书原生 table（≥4 列自动宽屏），mode=text 时降级为 Markdown 表格',
+  ).optional(),
   task_id: z
     .string()
-    .describe('关联的任务 id；插件在通知开头补写「名称 (id)」，text 里不要重复')
+    .describe('关联的任务 id（含已归档任务）；插件在通知开头补写「名称 (id)」，text 里不要重复')
     .optional(),
 });
 
@@ -144,6 +179,129 @@ function readOptionalText(
   return { value: value.trim() };
 }
 
+/** 围栏代码块开头（``` 或 ~~~）。 */
+const FENCED_CODE_RE = /^ {0,3}(`{3,}|~{3,})/m;
+
+/** Markdown 表格分隔行（例如 `| --- | :---: |`）。 */
+const MARKDOWN_TABLE_RE = /^\|?[\s:-]+\|[\s|:-]+$/m;
+
+/** 缺 summary 时的自动兜底标题最大字符数。 */
+const AUTO_SUMMARY_MAX_CHARS = 60;
+
+/** 校验并解析可选 `table` 参数。 */
+function parseTable(raw: unknown): { value?: NotifyTable; error?: NotifyResult } {
+  if (raw === undefined) return {};
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { error: failure('invalid-table', 'table 必须是包含 columns 和 rows 的对象') };
+  }
+  const record = raw as Record<string, unknown>;
+  const rawColumns = record['columns'];
+  const rawRows = record['rows'];
+  if (
+    !Array.isArray(rawColumns) ||
+    rawColumns.length === 0 ||
+    rawColumns.length > TABLE_MAX_COLUMNS
+  ) {
+    return {
+      error: failure('invalid-table', `table.columns 必须是 1–${TABLE_MAX_COLUMNS} 个列定义数组`),
+    };
+  }
+  if (!Array.isArray(rawRows) || rawRows.length > TABLE_MAX_ROWS) {
+    return {
+      error: failure('invalid-table', `table.rows 必须是数组且不超过 ${TABLE_MAX_ROWS} 行`),
+    };
+  }
+  const columns: NotifyTableColumn[] = [];
+  const seenKeys = new Set<string>();
+  for (const item of rawColumns) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return { error: failure('invalid-table', 'table.columns 每项必须是对象') };
+    }
+    const col = item as Record<string, unknown>;
+    const key = typeof col['key'] === 'string' ? col['key'].trim() : '';
+    const title = typeof col['title'] === 'string' ? col['title'].trim() : '';
+    if (key === '' || title === '') {
+      return { error: failure('invalid-table', 'table.columns 每项必须提供非空 key 与 title') };
+    }
+    if (seenKeys.has(key)) {
+      return { error: failure('invalid-table', `table.columns 存在重复的列 key：${key}`) };
+    }
+    seenKeys.add(key);
+    const rawType = col['type'];
+    if (
+      rawType !== undefined &&
+      (typeof rawType !== 'string' || !(TABLE_COLUMN_TYPES as readonly string[]).includes(rawType))
+    ) {
+      return {
+        error: failure(
+          'invalid-table',
+          `table.columns[].type 只能是 ${TABLE_COLUMN_TYPES.join(' / ')}`,
+        ),
+      };
+    }
+    columns.push({
+      key,
+      title,
+      ...(rawType === undefined ? {} : { type: rawType as TableColumnType }),
+    });
+  }
+  const rows: Record<string, NotifyTableCell>[] = [];
+  for (const item of rawRows) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return { error: failure('invalid-table', 'table.rows 每项必须是键值对象') };
+    }
+    const row: Record<string, NotifyTableCell> = {};
+    for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+      if (v === undefined || v === null) continue;
+      if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
+        return { error: failure('invalid-table', 'table.rows 单元格只允许字符串、数字或布尔值') };
+      }
+      row[k] = v;
+    }
+    rows.push(row);
+  }
+  return { value: { columns, rows } };
+}
+
+/** 确定性载体路由：决定发普通气泡（text）还是 Card 2.0（card）。 */
+export function resolveCarrier(input: {
+  readonly mode?: 'auto' | 'text' | 'card';
+  readonly text: string;
+  readonly summary?: string;
+  readonly status?: NotifyStatus;
+  readonly highlights?: string;
+  readonly table?: NotifyTable;
+}): 'text' | 'card' {
+  if (input.mode === 'card') return 'card';
+  if (input.mode === 'text') return 'text';
+  if (input.highlights !== undefined || input.table !== undefined || input.summary !== undefined) {
+    return 'card';
+  }
+  if (input.status !== undefined && input.status !== 'info') return 'card';
+  const trimmed = input.text.trim();
+  if (trimmed === '') return 'text';
+  if (trimmed.length > AUTO_CARD_MAX_TEXT_CHARS) return 'card';
+  const nonEmptyLines = trimmed.split(/\r?\n/).filter((line) => line.trim() !== '').length;
+  if (nonEmptyLines > AUTO_CARD_MAX_TEXT_LINES) return 'card';
+  if (FENCED_CODE_RE.test(trimmed) || MARKDOWN_TABLE_RE.test(trimmed)) return 'card';
+  return 'text';
+}
+
+/** 缺 summary 时的确定性兜底提炼：`titleLine(highlights) → titleLine(text) → '通知'`。 */
+function fallbackSummaryOf(highlights: string | undefined, text: string): string {
+  const raw =
+    highlights !== undefined && highlights.trim() !== ''
+      ? titleLine(highlights)
+      : text.trim() !== ''
+        ? titleLine(text)
+        : '';
+  const clean = raw.trim();
+  if (clean === '') return '通知';
+  return clean.length > AUTO_SUMMARY_MAX_CHARS
+    ? `${clean.slice(0, AUTO_SUMMARY_MAX_CHARS - 1)}…`
+    : clean;
+}
+
 /** 一次待发送的消息：正文、卡片或一个附件。 */
 interface Outgoing {
   readonly type: 'post' | 'interactive' | 'image' | 'file';
@@ -151,39 +309,43 @@ interface Outgoing {
   readonly attachment?: Attachment;
 }
 
-/** 组织正文消息：文本模式不超过单条上限时发一条 post 富文本，超过时发正文铺开的卡片。 */
+/** 组织正文消息：text 模式不超过单条上限时发 post 富文本，超过时发正文铺开的卡片；card 模式走 Card 2.0。 */
 function outgoingOf(
   mode: 'text' | 'card',
   text: string,
   summary: string | undefined,
   taskLabel: string | undefined,
+  taskArchived: boolean | undefined,
   status: NotifyStatus | undefined,
   highlights: string | undefined,
+  table: NotifyTable | undefined,
 ): Outgoing[] {
   const hasText = text.trim() !== '';
   const hasHighlights = highlights !== undefined && highlights.trim() !== '';
-  if (!hasText && !hasHighlights) return [];
+  const hasTable = table !== undefined;
+  if (!hasText && !hasHighlights && !hasTable) return [];
   const cardOf = (title: string, plain: boolean): Outgoing[] =>
     buildCards({
       summary: title,
       markdown: text,
       ...(status === undefined ? {} : { status }),
       ...(hasHighlights ? { highlights } : {}),
+      ...(hasTable ? { table } : {}),
       ...(taskLabel === undefined ? {} : { taskLabel }),
+      ...(taskArchived === true ? { taskArchived: true } : {}),
       ...(plain ? { plain: true } : {}),
     }).map((card) => ({ type: 'interactive', body: JSON.stringify(card) }));
   if (mode === 'card') {
-    const resolvedTitle = summary ?? titleLine(highlights ?? text);
+    const resolvedTitle = summary ?? fallbackSummaryOf(highlights, text);
     return cardOf(resolvedTitle, false);
   }
-  const combined =
-    hasHighlights && hasText
-      ? `${highlights}\n\n${text}`
-      : hasHighlights
-        ? (highlights ?? '')
-        : text;
+  const parts: string[] = [];
+  if (hasHighlights) parts.push(highlights);
+  if (hasTable) parts.push(tableToMarkdown(table));
+  if (hasText) parts.push(text);
+  const combined = parts.join('\n\n');
   const full = taskLabel === undefined ? combined : `${taskLabel}\n\n${combined}`;
-  if (full.length > MAX_MESSAGE_CHARS) return cardOf(titleLine(combined), true);
+  if (full.length > MAX_MESSAGE_CHARS) return cardOf(titleLine(combined) || '通知', true);
   return [{ type: 'post', body: full }];
 }
 
@@ -236,33 +398,38 @@ export async function sendNotification(
   const highlightsArg = readOptionalText(record, 'highlights', 'invalid-highlights');
   if (highlightsArg.error !== undefined) return highlightsArg.error;
   const highlights = highlightsArg.value;
-  if (text.trim() === '' && highlights === undefined && attachmentPaths.length === 0) {
-    return failure('invalid-args', 'text、highlights 与 attachments 至少要给出一个');
+  const tableArg = parseTable(record['table']);
+  if (tableArg.error !== undefined) return tableArg.error;
+  const table = tableArg.value;
+  if (
+    text.trim() === '' &&
+    highlights === undefined &&
+    table === undefined &&
+    attachmentPaths.length === 0
+  ) {
+    return failure('invalid-args', 'text、highlights、table 与 attachments 至少要给出一个');
   }
   const reply = readOptionalText(record, 'reply_to', 'invalid-reply-to');
   if (reply.error !== undefined) return reply.error;
   const rawMode = record['mode'];
-  if (rawMode !== undefined && rawMode !== 'text' && rawMode !== 'card') {
-    return failure('invalid-mode', 'mode 只能是 text 或 card');
+  if (rawMode !== undefined && rawMode !== 'auto' && rawMode !== 'text' && rawMode !== 'card') {
+    return failure('invalid-mode', 'mode 只能是 auto、text 或 card');
   }
   const rawStatus = record['status'];
   if (rawStatus !== undefined && !isNotifyStatus(rawStatus)) {
     return failure('invalid-status', `status 只能是 ${NOTIFY_STATUSES.join(' / ')}`);
   }
   const status: NotifyStatus | undefined = rawStatus;
-  // 传入 highlights 且未显式指定 mode=text 时自动以卡片发送，确保顶部高亮区生效。
-  const mode: 'text' | 'card' =
-    rawMode === 'card' || (rawMode === undefined && highlights !== undefined) ? 'card' : 'text';
   const summary = readOptionalText(record, 'summary', 'invalid-summary');
   if (summary.error !== undefined) return summary.error;
-  if (
-    rawMode === 'card' &&
-    text.trim() !== '' &&
-    highlights === undefined &&
-    summary.value === undefined
-  ) {
-    return failure('invalid-summary', 'card 模式必须提供非空 summary');
-  }
+  const mode = resolveCarrier({
+    ...(rawMode === undefined ? {} : { mode: rawMode }),
+    text,
+    ...(summary.value === undefined ? {} : { summary: summary.value }),
+    ...(status === undefined ? {} : { status }),
+    ...(highlights === undefined ? {} : { highlights }),
+    ...(table === undefined ? {} : { table }),
+  });
   const taskArg = readOptionalText(record, 'task_id', 'invalid-task-id');
   if (taskArg.error !== undefined) return taskArg.error;
   const owner = deps.getOwner();
@@ -288,8 +455,10 @@ export async function sendNotification(
       text,
       summary.value,
       task === undefined ? undefined : `${task.title} (${task.id})`,
+      task?.archived,
       status,
       highlights,
+      table,
     ),
     ...attachments.map(
       (attachment): Outgoing => ({
@@ -367,7 +536,7 @@ export function buildNotifyTool(deps: NotifyToolDeps): ToolDefinition {
   return {
     name: NOTIFY_TOOL_NAME,
     description:
-      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息；正文按 Markdown 渲染，mode 为 card 或传入 highlights 时发送卡片（summary 常显、status 映射顶栏主题色与状态标签、highlights 顶部高亮常显、text 短文直出、长文自动分章节折叠）；attachments 按顺序逐个发送本地文件，图片按图片消息、其余按文件消息，最多 10 个；task_id 关联任务，插件在通知开头补写任务名。成功返回第一条消息标识与已发附件条数。',
+      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息；mode 默认 auto，由插件按内容形态自动路由（短文发气泡，中长文/含代码块或表格/带状态或 highlights/table/summary 自动升格为 Card 2.0）；卡片支持 status 主题色与胶囊、highlights 顶部高亮常显、table 原生数据表格（≥4 列自动宽屏）以及 text 短文直出/长文分章折叠；attachments 按顺序逐个发送本地文件，最多 10 个；task_id 关联活跃或已归档任务，插件自动补写任务名。成功返回第一条消息标识与已发附件条数。',
     parameters: parametersOf(NOTIFY_ARGS_SCHEMA),
     output: {
       schema: {

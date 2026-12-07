@@ -15,7 +15,7 @@ import { describeError, reminder } from './utils.ts';
 export const BRIDGE_REMINDER = [
   '<lark-message> 块是用户通过飞书远程发送的消息。',
   '用户只能看到 lark_notify 发送的内容，看不到本会话的回复。',
-  '- 回复用户时调用 lark_notify，把要发给用户的内容放进 text；重要结果、待确认或异常通知使用 mode: "card"，标注 status（done / question / error / progress / info），把 3-5 行核心结论放进 highlights（顶部常显），完整详情放进 text。',
+  '- 回复用户时调用 lark_notify，把要发给用户的内容放进 text；mode 默认 auto 会按长度与结构自动选气泡或卡片，重要结果、待确认或异常标注 status（done / question / error / progress / info），核心结论放 highlights，多行清单或对比优先传 table。',
   '- lark_notify 成功送达后，本轮正文最多一句概述，可以为空；完整内容只写在通知里。',
   '- 通知失败时把完整内容留在正文，不因概述规则丢失信息。',
   '- 同一批输入里，同一任务的内容合并成一条回复，不同任务各回一条；回复之后到达的消息单独回复。',

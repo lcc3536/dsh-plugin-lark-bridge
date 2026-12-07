@@ -1,7 +1,7 @@
 // 卡片构造测试：结构、体积上限、拆分边界与序号。
 import { describe, expect, it } from 'vitest';
 
-import { buildCards, CARD_BYTE_LIMIT, titleLine } from '../src/notify-card.ts';
+import { buildCards, CARD_BYTE_LIMIT, tableToMarkdown, titleLine } from '../src/notify-card.ts';
 
 const bytes = (card: unknown) => Buffer.byteLength(JSON.stringify(card), 'utf8');
 
@@ -117,6 +117,89 @@ describe('buildCards', () => {
     const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
     expect(elements).toHaveLength(1);
     expect(elements[0]).toMatchObject({ tag: 'column_set', background_style: 'orange-50' });
+  });
+
+  it('taskArchived 为 true 时在顶栏追加灰色「已结束」胶囊', () => {
+    const card = firstCard(
+      buildCards({
+        summary: '任务已归档',
+        markdown: '全部完成',
+        status: 'done',
+        taskLabel: '优化卡片 (task-1)',
+        taskArchived: true,
+      }),
+    );
+    expect(card.header).toMatchObject({
+      subtitle: { content: '优化卡片 (task-1)' },
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: '已完成' }, color: 'green' },
+        { tag: 'text_tag', text: { tag: 'plain_text', content: '已结束' }, color: 'neutral' },
+      ],
+    });
+  });
+
+  it('table 挂在 body 根节点、支持 tag 自动配色、≥4 列自动宽屏且超 28KB 按行拆卡', () => {
+    const wideTable = {
+      columns: [
+        { key: 'id', title: '编号' },
+        { key: 'name', title: '模块' },
+        { key: 'count', title: '数量', type: 'number' as const },
+        { key: 'state', title: '状态', type: 'tag' as const },
+      ],
+      rows: [
+        { id: '1', name: 'P6', count: 3, state: '完成' },
+        { id: '2', name: 'P4', count: 5, state: '失败' },
+      ],
+    };
+    const card = firstCard(buildCards({ summary: '总览', markdown: '', table: wideTable }));
+    expect((card.config as { width_mode?: string }).width_mode).toBe('fill');
+    const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+    expect(elements[0]).toMatchObject({
+      tag: 'table',
+      page_size: 5,
+      rows: [
+        { id: '1', name: 'P6', count: 3, state: [{ text: '完成', color: 'green' }] },
+        { id: '2', name: 'P4', count: 5, state: [{ text: '失败', color: 'red' }] },
+      ],
+    });
+
+    const bigRows = Array.from({ length: 40 }, (_, i) => ({
+      id: String(i),
+      detail: '长单元格内容'.repeat(120),
+    }));
+    const cards = buildCards({
+      summary: '超大表',
+      markdown: '',
+      table: {
+        columns: [
+          { key: 'id', title: 'ID' },
+          { key: 'detail', title: '详情' },
+        ],
+        rows: bigRows,
+      },
+    });
+    expect(cards.length).toBeGreaterThan(1);
+    for (const c of cards) {
+      expect(Buffer.byteLength(JSON.stringify(c), 'utf8')).toBeLessThanOrEqual(CARD_BYTE_LIMIT);
+    }
+    const totalRows = cards.reduce(
+      (sum, c) =>
+        sum +
+        ((c.body as { elements: Array<{ rows?: unknown[] }> }).elements[0]?.rows?.length ?? 0),
+      0,
+    );
+    expect(totalRows).toBe(40);
+  });
+
+  it('tableToMarkdown 生成标准 Markdown 管道表并转义管道符与换行', () => {
+    const md = tableToMarkdown({
+      columns: [
+        { key: 'k', title: '列A' },
+        { key: 'v', title: '列B' },
+      ],
+      rows: [{ k: 'a|b', v: '行1\n行2' }],
+    });
+    expect(md).toBe('| 列A | 列B |\n| --- | --- |\n| a\\|b | 行1 行2 |');
   });
 
   it('带任务名时写进副标题，不带时没有副标题', () => {

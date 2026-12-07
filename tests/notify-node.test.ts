@@ -96,8 +96,14 @@ describe('parseNotifyArgs', () => {
     ).toEqual({ text: '全文', summary: '已完成', taskId: 'task-1' });
   });
 
-  it('文本模式忽略 summary，空值不产生字段', () => {
-    expect(parseNotifyArgs(JSON.stringify({ text: 'a', summary: '总结' }))).toEqual({ text: 'a' });
+  it('显式文本模式忽略 summary，auto/card 保留 summary，空值不产生字段', () => {
+    expect(parseNotifyArgs(JSON.stringify({ text: 'a', mode: 'text', summary: '总结' }))).toEqual({
+      text: 'a',
+    });
+    expect(parseNotifyArgs(JSON.stringify({ text: 'a', summary: '总结' }))).toEqual({
+      text: 'a',
+      summary: '总结',
+    });
     expect(
       parseNotifyArgs(JSON.stringify({ text: 'a', mode: 'card', summary: ' ', task_id: '' })),
     ).toEqual({ text: 'a' });
@@ -318,5 +324,22 @@ describe('buildNotifyNode 附件', () => {
       status: 'done',
       highlights: '- 已通过测试',
     });
+  });
+
+  it('解析 table，且仅传 table 无正文时也产出卡片', () => {
+    const table = {
+      columns: [
+        { key: 'name', title: '任务' },
+        { key: 'status', title: '状态', type: 'tag' as const },
+      ],
+      rows: [{ name: 'P6', status: '完成' }],
+    };
+    const node = buildNotifyNode(
+      contextOf([
+        callEvent(1, 'lark_notify', { table }),
+        resultEvent(2, '已发送给用户（消息 om_1）'),
+      ]),
+    );
+    expect(node?.data).toEqual({ text: '', table });
   });
 });

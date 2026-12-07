@@ -60,7 +60,33 @@ describe('resolveTask', () => {
     });
   });
 
-  it('任务不存在或已结束时抛 task-not-found', async () => {
+  it('活跃台账未命中时回退读取 archive/<taskId>/task.json 并标记 archived', async () => {
+    const root = await temporary();
+    const home = await setup(root, { version: 2, tasks: [] });
+    const archiveDir = join(root, 'archive', task.id);
+    await mkdir(archiveDir, { recursive: true });
+    await writeFile(
+      join(archiveDir, 'task.json'),
+      JSON.stringify({ ...task, archivedAt: '2026-01-01T01:00:00.000+08:00' }),
+      'utf8',
+    );
+    await expect(resolveTask(task.id, home)).resolves.toEqual({
+      id: task.id,
+      title: '修复登录',
+      sessionId: 'worker-1',
+      archived: true,
+    });
+  });
+
+  it('拒绝包含路径穿越字符的 taskId，直接抛 task-not-found', async () => {
+    const root = await temporary();
+    const home = await setup(root, { version: 2, tasks: [] });
+    await expect(resolveTask('../message-task-status', home)).rejects.toMatchObject({
+      code: 'task-not-found',
+    });
+  });
+
+  it('任务不存在且未归档时抛 task-not-found', async () => {
     const root = await temporary();
     const home = await setup(root, { version: 2, tasks: [] });
     await expect(resolveTask('task-20260101000000-ffff', home)).rejects.toMatchObject({

@@ -238,12 +238,12 @@ describe('sendNotification 卡片模式', () => {
     });
   });
 
-  it('card 模式缺少 summary 或 mode 非法时拒绝', async () => {
-    const missing = send('正文', 'ou_1', undefined, { mode: 'card' });
-    await expect(missing.result).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'invalid-summary' },
-    });
+  it('card 模式缺 summary 时自动提炼标题，空白 summary 或非法 mode 时拒绝', async () => {
+    const autoSummary = send('## 核心结论\n\n详细内容', 'ou_1', undefined, { mode: 'card' });
+    await expect(autoSummary.result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
+    const card = JSON.parse(autoSummary.calls[0]?.options.input ?? '{}');
+    expect(card.header.title.content).toBe('核心结论');
+
     const blank = send('正文', 'ou_1', undefined, { mode: 'card', summary: '  ' });
     await expect(blank.result).resolves.toMatchObject({
       ok: false,
@@ -251,7 +251,56 @@ describe('sendNotification 卡片模式', () => {
     });
     const bad = send('正文', 'ou_1', undefined, { mode: 'fancy' });
     await expect(bad.result).resolves.toMatchObject({ ok: false, error: { code: 'invalid-mode' } });
-    expect(missing.calls.length + blank.calls.length + bad.calls.length).toBe(0);
+    expect(blank.calls.length + bad.calls.length).toBe(0);
+  });
+
+  it('mode 默认 auto：短纯文本走气泡，超 400 字/超 8 行/含代码块或表格/非 info 状态自动升格卡片', async () => {
+    const shortPlain = send('已收到，马上处理', 'ou_1');
+    await shortPlain.result;
+    expect(shortPlain.calls[0]?.args).toContain('--markdown');
+
+    const longText = send('长'.repeat(401), 'ou_1');
+    await longText.result;
+    expect(longText.calls[0]?.args).toContain('interactive');
+
+    const manyLines = send(Array.from({ length: 9 }, (_, i) => `行 ${i}`).join('\n'), 'ou_1');
+    await manyLines.result;
+    expect(manyLines.calls[0]?.args).toContain('interactive');
+
+    const withCode = send('```ts\nconst x = 1;\n```', 'ou_1');
+    await withCode.result;
+    expect(withCode.calls[0]?.args).toContain('interactive');
+
+    const withStatus = send('已完成部署', 'ou_1', undefined, { status: 'done' });
+    await withStatus.result;
+    expect(withStatus.calls[0]?.args).toContain('interactive');
+    expect(JSON.parse(withStatus.calls[0]?.options.input ?? '{}').header.template).toBe('green');
+  });
+
+  it('table 参数在 auto 下发送原生表格卡片，在 mode=text 下自动降级为 Markdown 管道表', async () => {
+    const table = {
+      columns: [
+        { key: 'name', title: '项' },
+        { key: 'state', title: '状态', type: 'tag' },
+      ],
+      rows: [{ name: 'P7', state: '完成' }],
+    };
+    const asCard = send({ table, summary: '验收表' }, 'ou_1');
+    await expect(asCard.result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
+    expect(asCard.calls[0]?.args).toContain('interactive');
+    const card = JSON.parse(asCard.calls[0]?.options.input ?? '{}');
+    expect(card.body.elements[0].tag).toBe('table');
+
+    const asText = send({ mode: 'text', table }, 'ou_1');
+    await expect(asText.result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
+    expect(asText.calls[0]?.args).toContain('--markdown');
+    expect(asText.calls[0]?.options.input).toContain('| 项 | 状态 |');
+
+    const invalid = send({ table: { columns: [], rows: [] } }, 'ou_1');
+    await expect(invalid.result).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'invalid-table' },
+    });
   });
 
   it('card 模式带 reply_to 时首张卡片用回复接口', async () => {
@@ -289,9 +338,9 @@ describe('sendNotification 卡片模式', () => {
 });
 
 describe('sendNotification 超长文本模式', () => {
-  it('超过单条上限时改发正文铺开的卡片，标题取正文首个非空行', async () => {
+  it('显式 text 模式超过单条上限时改发正文铺开的卡片，标题取正文首个非空行', async () => {
     const markdown = `## 长报告\n\n${'内容'.repeat(10_000)}`;
-    const { result, calls } = send(markdown, 'ou_1');
+    const { result, calls } = send(markdown, 'ou_1', undefined, { mode: 'text' });
     await expect(result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
     expect(calls.length).toBeGreaterThan(1);
     expect(calls[0]?.args).toEqual([
@@ -328,10 +377,16 @@ describe('sendNotification 超长文本模式', () => {
     expect(card.header.title.content.includes('\n')).toBe(false);
   });
 
-  it('带 task_id 的超长正文把任务名写进副标题，首行仍在正文内', async () => {
+  it('带 task_id 的显式 text 超长正文把任务名写进副标题，首行仍在正文内', async () => {
     const resolveTask = async () => TASK;
     const markdown = `## 长报告\n\n${'内容'.repeat(10_000)}`;
-    const { calls, result } = send(markdown, 'ou_1', undefined, { task_id: 'task-1' }, resolveTask);
+    const { calls, result } = send(
+      markdown,
+      'ou_1',
+      undefined,
+      { mode: 'text', task_id: 'task-1' },
+      resolveTask,
+    );
     await result;
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.header.subtitle.content).toBe('修复登录 (task-1)');
@@ -357,9 +412,9 @@ describe('sendNotification 超长文本模式', () => {
     ]);
   });
 
-  it('正好等于单条上限仍发普通消息', async () => {
+  it('显式 text 模式正好等于单条上限仍发普通消息', async () => {
     const text = 'x'.repeat(15_000);
-    const { calls, result } = send(text, 'ou_1');
+    const { calls, result } = send(text, 'ou_1', undefined, { mode: 'text' });
     await result;
     expect(calls).toHaveLength(1);
     expect(calls[0]?.args).toContain('--markdown');
@@ -390,17 +445,27 @@ describe('sendNotification 任务关联', () => {
     expect(calls[0]?.options.input).toBe('修复登录 (task-1)\n\n进度 80%');
   });
 
-  it('卡片模式把任务名写进副标题，正文不改', async () => {
+  it('卡片模式把任务名写进副标题，归档任务自动追加灰色「已结束」胶囊', async () => {
+    const archivedResolver = async () => ({ ...TASK, archived: true });
     const { calls, result } = send(
       '正文',
       'ou_1',
       undefined,
-      { task_id: 'task-1', mode: 'card', summary: '修复登录已完成' },
-      resolveTask,
+      { task_id: 'task-1', mode: 'card', summary: '修复登录已完成', status: 'done' },
+      archivedResolver,
     );
-    await result;
+    await expect(result).resolves.toMatchObject({
+      ok: true,
+      taskSessionId: 'session-task-1',
+      taskTitle: '修复登录',
+    });
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.header.subtitle.content).toBe('修复登录 (task-1)');
+    expect(card.header.text_tag_list).toContainEqual({
+      tag: 'text_tag',
+      text: { tag: 'plain_text', content: '已结束' },
+      color: 'neutral',
+    });
     expect(card.body.elements[0].content).toBe('正文');
   });
 
@@ -470,7 +535,8 @@ describe('buildNotifyTool', () => {
     expect(parameters.properties?.['reply_to']).toMatchObject({ type: 'string' });
     expect(parameters.properties?.['summary']).toMatchObject({ type: 'string' });
     expect(parameters.properties?.['task_id']).toMatchObject({ type: 'string' });
-    expect(parameters.properties?.['mode']).toMatchObject({ enum: ['text', 'card'] });
+    expect(parameters.properties?.['mode']).toMatchObject({ enum: ['auto', 'text', 'card'] });
+    expect(parameters.properties?.['table']).toMatchObject({ type: 'object' });
     expect(parameters.required).toBeUndefined();
     expect(parameters).not.toHaveProperty('$schema');
     expect(Object.keys(parameters)).toEqual(['type', 'properties', 'additionalProperties']);
