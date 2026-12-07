@@ -26,7 +26,6 @@ import {
   TABLE_MAX_ROWS,
   type TableColumnType,
   tableToMarkdown,
-  titleLine,
 } from './notify-card.ts';
 import type { ResolvedTask } from './notify-tasks.ts';
 import type { Agent, ToolDefinition, ToolRunContext } from './types.ts';
@@ -95,12 +94,12 @@ const NOTIFY_TABLE_SCHEMA = z.object({
     .describe(`数据行，最多 ${TABLE_MAX_ROWS} 行`),
 });
 
-/** 参数 schema：`text`、`highlights`、`table`、`attachments` 至少提供一个，其余可选。 */
+/** 参数 schema：`text`、`table`、`attachments` 至少提供一个，其余可选。 */
 export const NOTIFY_ARGS_SCHEMA = z.object({
   text: z
     .string()
     .describe(
-      '要发送给用户的 Markdown 正文；mode 默认 auto 时自动按长度/结构选气泡或卡片；带 highlights、table 或 attachments 时可省略',
+      '要发送给用户的 Markdown 正文；mode 默认 auto 时自动按长度/结构选气泡或卡片；带 table 或 attachments 时可省略',
     )
     .optional(),
   attachments: z
@@ -113,12 +112,14 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
   mode: z
     .enum(['auto', 'text', 'card'])
     .describe(
-      'auto（默认）由插件按内容形态自动路由：短文本发气泡，中长文/含代码块或表格/带状态或结构化字段自动升格卡片；text 强制普通消息；card 强制卡片',
+      'auto（默认）由插件按内容形态自动路由：短文本发气泡，中长文/含代码块或表格/带状态或 summary/table 自动升格卡片；text 强制普通消息；card 强制卡片',
     )
     .optional(),
   summary: z
     .string()
-    .describe('卡片顶部标题（一句话总结）；省略时插件自动从 highlights 或 text 首行提炼')
+    .describe(
+      '卡片顶部标题（一句话总结）；有就写、没有就不写，省略时不从正文硬抠标题（纯 info 渲染无顶栏极简卡，非 info/已结束仅显示状态标题）',
+    )
     .optional(),
   status: z
     .enum(NOTIFY_STATUSES)
@@ -126,18 +127,14 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
       '通知语义状态：info（常规）/ progress（进展）/ done（已完成）/ question（待确认）/ error（异常或阻塞）；非 info 状态自动走卡片并映射顶栏颜色、图标、状态胶囊与会话列表预览',
     )
     .optional(),
-  highlights: z
-    .string()
-    .describe(
-      '卡片顶部常显的核心结论或待确认问题（3-5 行 Markdown，不折叠）；传入且未显式指定 mode=text 时自动以卡片发送',
-    )
-    .optional(),
   table: NOTIFY_TABLE_SCHEMA.describe(
     '原生结构化数据表格（适合多任务总览、方案对比、多文件结果清单）；卡片模式渲染为飞书原生 table（≥4 列自动宽屏），mode=text 时降级为 Markdown 表格',
   ).optional(),
   task_id: z
     .string()
-    .describe('关联的任务 id（含已归档任务）；插件在通知开头补写「名称 (id)」，text 里不要重复')
+    .describe(
+      '关联的任务 id（含已归档任务）；插件自动补写「名称 (id)」（气泡在开头，卡片在底部），text 里不要重复',
+    )
     .optional(),
 });
 
@@ -189,9 +186,6 @@ const FENCED_CODE_RE = /^ {0,3}(`{3,}|~{3,})/m;
 
 /** Markdown 表格分隔行（例如 `| --- | :---: |`）。 */
 const MARKDOWN_TABLE_RE = /^\|?[\s:-]+\|[\s|:-]+$/m;
-
-/** 缺 summary 时的自动兜底标题最大字符数。 */
-const AUTO_SUMMARY_MAX_CHARS = 60;
 
 /** 校验并解析可选 `table` 参数。 */
 function parseTable(raw: unknown): { value?: NotifyTable; error?: NotifyResult } {
@@ -274,12 +268,11 @@ export function resolveCarrier(input: {
   readonly text: string;
   readonly summary?: string;
   readonly status?: NotifyStatus;
-  readonly highlights?: string;
   readonly table?: NotifyTable;
 }): 'text' | 'card' {
   if (input.mode === 'card') return 'card';
   if (input.mode === 'text') return 'text';
-  if (input.highlights !== undefined || input.table !== undefined || input.summary !== undefined) {
+  if (input.table !== undefined || input.summary !== undefined) {
     return 'card';
   }
   if (input.status !== undefined && input.status !== 'info') return 'card';
@@ -290,21 +283,6 @@ export function resolveCarrier(input: {
   if (nonEmptyLines > AUTO_CARD_MAX_TEXT_LINES) return 'card';
   if (FENCED_CODE_RE.test(trimmed) || MARKDOWN_TABLE_RE.test(trimmed)) return 'card';
   return 'text';
-}
-
-/** 缺 summary 时的确定性兜底提炼：`titleLine(highlights) → titleLine(text) → '通知'`。 */
-function fallbackSummaryOf(highlights: string | undefined, text: string): string {
-  const raw =
-    highlights !== undefined && highlights.trim() !== ''
-      ? titleLine(highlights)
-      : text.trim() !== ''
-        ? titleLine(text)
-        : '';
-  const clean = raw.trim();
-  if (clean === '') return '通知';
-  return clean.length > AUTO_SUMMARY_MAX_CHARS
-    ? `${clean.slice(0, AUTO_SUMMARY_MAX_CHARS - 1)}…`
-    : clean;
 }
 
 /** 一次待发送的消息：正文、卡片或一个附件。 */
@@ -323,35 +301,34 @@ function outgoingOf(
   taskLabel: string | undefined,
   taskArchived: boolean | undefined,
   status: NotifyStatus | undefined,
-  highlights: string | undefined,
   table: NotifyTable | undefined,
 ): Outgoing[] {
   const hasText = text.trim() !== '';
-  const hasHighlights = highlights !== undefined && highlights.trim() !== '';
   const hasTable = table !== undefined;
-  if (!hasText && !hasHighlights && !hasTable) return [];
-  const cardOf = (title: string, plain: boolean): Outgoing[] =>
+  if (!hasText && !hasTable) return [];
+  const cardOf = (title: string | undefined, plain: boolean): Outgoing[] =>
     buildCards({
-      summary: title,
+      ...(title === undefined ? {} : { summary: title }),
       markdown: text,
       ...(status === undefined ? {} : { status }),
-      ...(hasHighlights ? { highlights } : {}),
       ...(hasTable ? { table } : {}),
       ...(taskLabel === undefined ? {} : { taskLabel }),
       ...(taskArchived === true ? { taskArchived: true } : {}),
       ...(plain ? { plain: true } : {}),
-    }).map((card) => ({ type: 'interactive', body: JSON.stringify(card), cardSummary: title }));
+    }).map((card) => ({
+      type: 'interactive',
+      body: JSON.stringify(card),
+      ...(title === undefined ? {} : { cardSummary: title }),
+    }));
   if (mode === 'card') {
-    const resolvedTitle = summary ?? fallbackSummaryOf(highlights, text);
-    return cardOf(resolvedTitle, false);
+    return cardOf(summary, false);
   }
   const parts: string[] = [];
-  if (hasHighlights) parts.push(highlights);
   if (hasTable) parts.push(tableToMarkdown(table));
   if (hasText) parts.push(text);
   const combined = parts.join('\n\n');
   const full = taskLabel === undefined ? combined : `${taskLabel}\n\n${combined}`;
-  if (full.length > MAX_MESSAGE_CHARS) return cardOf(titleLine(combined) || '通知', true);
+  if (full.length > MAX_MESSAGE_CHARS) return cardOf(summary, true);
   return [{ type: 'post', body: full }];
 }
 
@@ -401,19 +378,11 @@ export async function sendNotification(
     return failure('invalid-attachments', 'attachments 必须是路径字符串数组');
   }
   const attachmentPaths = (rawAttachments ?? []) as string[];
-  const highlightsArg = readOptionalText(record, 'highlights', 'invalid-highlights');
-  if (highlightsArg.error !== undefined) return highlightsArg.error;
-  const highlights = highlightsArg.value;
   const tableArg = parseTable(record['table']);
   if (tableArg.error !== undefined) return tableArg.error;
   const table = tableArg.value;
-  if (
-    text.trim() === '' &&
-    highlights === undefined &&
-    table === undefined &&
-    attachmentPaths.length === 0
-  ) {
-    return failure('invalid-args', 'text、highlights、table 与 attachments 至少要给出一个');
+  if (text.trim() === '' && table === undefined && attachmentPaths.length === 0) {
+    return failure('invalid-args', 'text、table 与 attachments 至少要给出一个');
   }
   const reply = readOptionalText(record, 'reply_to', 'invalid-reply-to');
   if (reply.error !== undefined) return reply.error;
@@ -433,7 +402,6 @@ export async function sendNotification(
     text,
     ...(summary.value === undefined ? {} : { summary: summary.value }),
     ...(status === undefined ? {} : { status }),
-    ...(highlights === undefined ? {} : { highlights }),
     ...(table === undefined ? {} : { table }),
   });
   const taskArg = readOptionalText(record, 'task_id', 'invalid-task-id');
@@ -463,7 +431,6 @@ export async function sendNotification(
       task === undefined ? undefined : `${task.title} (${task.id})`,
       task?.archived,
       status,
-      highlights,
       table,
     ),
     ...attachments.map(
@@ -490,10 +457,10 @@ export async function sendNotification(
       const id = typeof data['message_id'] === 'string' ? data['message_id'] : undefined;
       if (id !== undefined) {
         messageIds.push(id);
-        if (item.type === 'interactive' && item.cardSummary !== undefined) {
+        if (item.type === 'interactive' && (item.cardSummary !== undefined || task !== undefined)) {
           try {
             await deps.onCardSent?.(id, {
-              summary: item.cardSummary,
+              summary: item.cardSummary ?? '',
               ...(task === undefined ? {} : { taskId: task.id, taskTitle: task.title }),
             });
           } catch {
@@ -554,7 +521,7 @@ export function buildNotifyTool(deps: NotifyToolDeps): ToolDefinition {
   return {
     name: NOTIFY_TOOL_NAME,
     description:
-      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息；mode 默认 auto，由插件按内容形态自动路由（短文发气泡，中长文/含代码块或表格/带状态或 highlights/table/summary 自动升格为 Card 2.0）；卡片支持 status 主题色与胶囊、highlights 顶部高亮常显、table 原生数据表格（≥4 列自动宽屏）以及 text 短文直出/长文分章折叠；attachments 按顺序逐个发送本地文件，最多 10 个；task_id 关联活跃或已归档任务，插件自动补写任务名。成功返回第一条消息标识与已发附件条数。',
+      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息；mode 默认 auto，由插件按内容形态自动路由（短文发气泡，中长文/含代码块或表格/带状态或 summary/table 自动升格为 Card 2.0）；卡片支持 6 态主题色与单胶囊、可选一句话 summary（省略时不硬抠正文）、table 原生数据表格（≥4 列自动宽屏）以及正文按最高级标题平铺折叠（全部默认收起）；attachments 按顺序逐个发送本地文件，最多 10 个；task_id 关联活跃或已归档任务，插件自动补写任务名（气泡在开头、卡片在底部）。成功返回第一条消息标识与已发附件条数。',
     parameters: parametersOf(NOTIFY_ARGS_SCHEMA),
     output: {
       schema: {

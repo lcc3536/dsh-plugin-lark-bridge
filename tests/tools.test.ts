@@ -203,46 +203,48 @@ describe('sendNotification 卡片模式', () => {
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.schema).toBe('2.0');
     expect(card.header.title.content).toBe('xxx 任务已完成');
-    expect(card.body.elements[0]).toEqual({ tag: 'markdown', content: '**标题**\n\n正文' });
+    expect(card.body.elements[0]).toMatchObject({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { content: '标题' } },
+      elements: [{ tag: 'markdown', content: '正文' }],
+    });
   });
 
-  it('card 模式透传 status 与 highlights，并支持仅传 highlights 自动以卡片发送', async () => {
-    const { result, calls } = send(
-      {
-        highlights: '- 完成 P1/P2/P3\n- 请验收',
-        status: 'done',
-      },
-      'ou_1',
-    );
+  it('非 info status 自动以卡片发送，缺 summary 时仅显示状态标题且不硬抠正文', async () => {
+    const { result, calls } = send('- 完成 P1/P2/P3\n- 请验收', 'ou_1', undefined, {
+      status: 'done',
+    });
     await expect(result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
     expect(calls[0]?.args).toContain('interactive');
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.header.template).toBe('green');
-    expect(card.header.title.content).toBe('- 完成 P1/P2/P3');
+    expect(card.header.title.content).toBe('已完成');
     expect(card.body.elements[0]).toMatchObject({
-      tag: 'column_set',
-      background_style: 'green-50',
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { content: '查看详情' } },
     });
   });
 
-  it('status 或 highlights 非法时拒绝发送', async () => {
+  it('status 非法时拒绝发送', async () => {
     const badStatus = send('正文', 'ou_1', undefined, { status: 'urgent' });
     await expect(badStatus.result).resolves.toMatchObject({
       ok: false,
       error: { code: 'invalid-status' },
     });
-    const badHighlights = send('正文', 'ou_1', undefined, { highlights: '   ' });
-    await expect(badHighlights.result).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'invalid-highlights' },
-    });
   });
 
-  it('card 模式缺 summary 时自动提炼标题，空白 summary 或非法 mode 时拒绝', async () => {
-    const autoSummary = send('## 核心结论\n\n详细内容', 'ou_1', undefined, { mode: 'card' });
-    await expect(autoSummary.result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
-    const card = JSON.parse(autoSummary.calls[0]?.options.input ?? '{}');
-    expect(card.header.title.content).toBe('核心结论');
+  it('card 模式缺 summary 时纯 info 渲染无 header 极简卡，空白 summary 或非法 mode 时拒绝', async () => {
+    const noSummary = send('## 核心结论\n\n详细内容', 'ou_1', undefined, { mode: 'card' });
+    await expect(noSummary.result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
+    const card = JSON.parse(noSummary.calls[0]?.options.input ?? '{}');
+    expect(card.header).toBeUndefined();
+    expect(card.body.elements[0]).toMatchObject({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { content: '核心结论' } },
+    });
 
     const blank = send('正文', 'ou_1', undefined, { mode: 'card', summary: '  ' });
     await expect(blank.result).resolves.toMatchObject({
@@ -338,7 +340,7 @@ describe('sendNotification 卡片模式', () => {
 });
 
 describe('sendNotification 超长文本模式', () => {
-  it('显式 text 模式超过单条上限时改发正文铺开的卡片，标题取正文首个非空行', async () => {
+  it('显式 text 模式超过单条上限时改发正文铺开的卡片，未传 summary 不生成 header', async () => {
     const markdown = `## 长报告\n\n${'内容'.repeat(10_000)}`;
     const { result, calls } = send(markdown, 'ou_1', undefined, { mode: 'text' });
     await expect(result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
@@ -358,7 +360,7 @@ describe('sendNotification 超长文本模式', () => {
       expect.stringMatching(/^lark-notify-/),
     ]);
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
-    expect(card.header.title.content).toMatch(/^长报告（1\/\d+）$/);
+    expect(card.header).toBeUndefined();
     expect(card.body.elements[0].tag).toBe('markdown');
     expect(card.body.elements).toHaveLength(1);
     expect((card.body.elements[0] as { content: string }).content.startsWith('## 长报告')).toBe(
@@ -366,10 +368,10 @@ describe('sendNotification 超长文本模式', () => {
     );
   });
 
-  it('标题跳过空行，首个非空行过长时截到 200 字符', async () => {
+  it('显式传超长 summary 时单行化并截到 200 字符', async () => {
     const title = '标'.repeat(300);
-    const markdown = `\n\n${title}\n\n${'内容'.repeat(10_000)}`;
-    const { calls, result } = send(markdown, 'ou_1');
+    const markdown = `${'内容'.repeat(10_000)}`;
+    const { calls, result } = send(markdown, 'ou_1', undefined, { summary: title });
     await result;
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.header.title.content.startsWith('标')).toBe(true);
@@ -377,7 +379,7 @@ describe('sendNotification 超长文本模式', () => {
     expect(card.header.title.content.includes('\n')).toBe(false);
   });
 
-  it('带 task_id 的显式 text 超长正文把任务名写进副标题，首行仍在正文内', async () => {
+  it('带 task_id 的显式 text 超长正文把任务名放在底部灰色小字，首行仍在正文内', async () => {
     const resolveTask = async () => TASK;
     const markdown = `## 长报告\n\n${'内容'.repeat(10_000)}`;
     const { calls, result } = send(
@@ -389,12 +391,16 @@ describe('sendNotification 超长文本模式', () => {
     );
     await result;
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
-    expect(card.header.subtitle.content).toBe('修复登录 (task-1)');
-    expect(card.header.title.content).toMatch(/^长报告（1\/\d+）$/);
-    expect(card.body.elements).toHaveLength(1);
+    expect(card.header).toBeUndefined();
+    expect(card.body.elements).toHaveLength(2);
     expect((card.body.elements[0] as { content: string }).content.startsWith('## 长报告')).toBe(
       true,
     );
+    expect(card.body.elements[1]).toEqual({
+      tag: 'markdown',
+      content: "<font color='grey'>修复登录 (task-1)</font>",
+      text_size: 'notation',
+    });
   });
 
   it('带 reply_to 的超长正文用回复接口发首张卡片', async () => {
@@ -445,7 +451,7 @@ describe('sendNotification 任务关联', () => {
     expect(calls[0]?.options.input).toBe('修复登录 (task-1)\n\n进度 80%');
   });
 
-  it('卡片模式把任务名写进副标题，归档任务独占灰色终态与单个「已结束」胶囊', async () => {
+  it('卡片模式把任务名放在底部灰色小字，归档任务独占灰色终态与单个「已结束」胶囊', async () => {
     const archivedResolver = async () => ({ ...TASK, archived: true });
     const { calls, result } = send(
       '正文',
@@ -461,7 +467,7 @@ describe('sendNotification 任务关联', () => {
     });
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.header.template).toBe('grey');
-    expect(card.header.subtitle.content).toBe('修复登录 (task-1)');
+    expect(card.header.subtitle).toBeUndefined();
     expect(card.header.text_tag_list).toEqual([
       {
         tag: 'text_tag',
@@ -470,7 +476,17 @@ describe('sendNotification 任务关联', () => {
       },
     ]);
     expect(card.config.summary.content).toBe('[已结束] 修复登录已完成 · 修复登录 (task-1)');
-    expect(card.body.elements[0].content).toBe('正文');
+    expect(card.body.elements[0]).toMatchObject({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { content: '查看详情' } },
+      elements: [{ tag: 'markdown', content: '正文' }],
+    });
+    expect(card.body.elements[1]).toEqual({
+      tag: 'markdown',
+      content: "<font color='grey'>修复登录 (task-1)</font>",
+      text_size: 'notation',
+    });
   });
 
   it('任务不存在或已结束时报错且不发送', async () => {

@@ -133,10 +133,8 @@ export function NotifyCard({
   taskStatus,
   t,
 }: NotifyCardProps) {
-  const { text, summary, status, highlights, table, attachments, taskId, taskTitle, sessionId } =
-    node.data;
+  const { text, summary, status, table, attachments, taskId, taskTitle, sessionId } = node.data;
   const statusBadge = status !== undefined && status !== 'info' ? STATUS_BADGES[status] : undefined;
-  const hasHighlights = highlights !== undefined && highlights.trim() !== '';
   const hasTable = table !== undefined && table.columns.length > 0;
   const hasText = text.trim() !== '';
   const attachmentPaths = attachments ?? [];
@@ -280,17 +278,8 @@ export function NotifyCard({
           </div>
         )}
       </div>
-      {expanded && (hasHighlights || hasTable || hasText) ? (
+      {expanded && (hasTable || hasText) ? (
         <div className="dsh-lark-notify-body" data-text-interaction-source="">
-          {hasHighlights ? (
-            <div
-              className="dsh-lark-notify-highlights"
-              data-dsh-lark-notify-highlights=""
-              data-status={status ?? 'info'}
-            >
-              <MarkdownText text={highlights} labels={labels} variant="compact" />
-            </div>
-          ) : null}
           {hasTable ? (
             <div className="dsh-lark-notify-table-wrap" data-dsh-lark-notify-table="">
               <table className="dsh-lark-notify-table">

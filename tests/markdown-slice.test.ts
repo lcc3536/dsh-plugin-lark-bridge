@@ -1,10 +1,11 @@
-// Markdown 清洗与卡片自动切片测试：标题清洗、代码块保护、短文直出、多章节拆面板与导语提取。
+// Markdown 清洗与极简卡片统一折叠切片测试：1~6 级标题清洗、代码块保护、按最高级标题平铺拆抽屉、孤立总标题跳过与无标题兜底。
 import { describe, expect, it } from 'vitest';
 
 import {
   cleanMarkdownHeadings,
   cleanTitleLine,
   DEFAULT_PANEL_TITLE,
+  OVERVIEW_PANEL_TITLE,
   sliceMarkdownForCard,
 } from '../src/markdown-slice.ts';
 
@@ -22,10 +23,10 @@ describe('cleanTitleLine', () => {
 });
 
 describe('cleanMarkdownHeadings', () => {
-  it('将正文 #/##/### 转为加粗并压缩连续空行', () => {
-    const input = '# 一级\n\n\n\n## 二级\n正文\n### **已加粗**\n#### 四级保留';
+  it('将正文 1~6 级 ATX 标题全部转为加粗并压缩连续空行', () => {
+    const input = '# 一级\n\n\n\n## 二级\n正文\n### **已加粗**\n#### 四级\n###### 六级';
     expect(cleanMarkdownHeadings(input)).toBe(
-      '**一级**\n\n**二级**\n正文\n**已加粗**\n#### 四级保留',
+      '**一级**\n\n**二级**\n正文\n**已加粗**\n**四级**\n**六级**',
     );
   });
 
@@ -51,64 +52,87 @@ describe('cleanMarkdownHeadings', () => {
 });
 
 describe('sliceMarkdownForCard', () => {
-  it('短文（≤600 字且 ≤12 非空行）直接铺开不折叠', () => {
-    const sliced = sliceMarkdownForCard('# 结果\n\n全部通过');
-    expect(sliced).toEqual({ inline: '**结果**\n\n全部通过', sections: [] });
+  it('无标题正文整体收进单个默认收起的「查看详情」抽屉并保留自然段', () => {
+    const input = '第一段内容。\n\n第二段内容。';
+    expect(sliceMarkdownForCard(input)).toEqual({
+      sections: [
+        { title: DEFAULT_PANEL_TITLE, content: '第一段内容。\n\n第二段内容。', expanded: false },
+      ],
+    });
   });
 
-  it('超过 12 非空行即使不足 600 字也进入长文处理', () => {
-    const lines = Array.from({ length: 15 }, (_, i) => `- 条目 ${i + 1}`).join('\n');
-    const sliced = sliceMarkdownForCard(lines);
-    expect(sliced.inline).toBeUndefined();
-    expect(sliced.sections.length).toBeGreaterThan(0);
+  it('按实际最高级标题平铺拆抽屉，全部默认收起，导语收进「概述」，内部更深层级标题转加粗', () => {
+    const input = [
+      '前置导语。',
+      '',
+      '## 改动清单',
+      '### 前端',
+      '- 删除高亮块',
+      '#### 细节',
+      '- 样式清理',
+      '',
+      '## 验证结果',
+      '全部单测通过。',
+    ].join('\n');
+    expect(sliceMarkdownForCard(input)).toEqual({
+      sections: [
+        { title: OVERVIEW_PANEL_TITLE, content: '前置导语。', expanded: false },
+        {
+          title: '改动清单',
+          content: '**前端**\n- 删除高亮块\n**细节**\n- 样式清理',
+          expanded: false,
+        },
+        { title: '验证结果', content: '全部单测通过。', expanded: false },
+      ],
+    });
   });
 
-  it('多章节长文提取导语作 lead，各 ## 章节拆为命名折叠面板', () => {
-    const bodyA = 'A'.repeat(350);
-    const bodyB = 'B'.repeat(350);
-    const input = `这是核心导语总结。\n\n## 改动清单\n${bodyA}\n\n### 验证结果\n${bodyB}`;
-    const sliced = sliceMarkdownForCard(input);
-    expect(sliced.inline).toBeUndefined();
-    expect(sliced.lead).toBe('这是核心导语总结。');
-    expect(sliced.sections).toEqual([
-      { title: '改动清单', content: bodyA, expanded: false },
-      { title: '验证结果', content: bodyB, expanded: false },
-    ]);
+  it('整篇仅在最开头出现唯一 1 个 # 总标题且下方有多个 ## 章节时，跳过孤立总标题改按 ## 拆', () => {
+    const input = [
+      '# 架构评审报告',
+      '',
+      '一句话背景说明。',
+      '',
+      '## 现状问题',
+      '正文 A',
+      '',
+      '## 改造方案',
+      '正文 B',
+    ].join('\n');
+    expect(sliceMarkdownForCard(input)).toEqual({
+      sections: [
+        { title: OVERVIEW_PANEL_TITLE, content: '一句话背景说明。', expanded: false },
+        { title: '现状问题', content: '正文 A', expanded: false },
+        { title: '改造方案', content: '正文 B', expanded: false },
+      ],
+    });
   });
 
-  it('多章节长文无导语且无外部 highlights 时，默认展开第一段避免全黑盒', () => {
-    const bodyA = 'A'.repeat(350);
-    const bodyB = 'B'.repeat(350);
-    const input = `## 第一章\n${bodyA}\n\n## 第二章\n${bodyB}`;
-    const sliced = sliceMarkdownForCard(input);
-    expect(sliced.lead).toBeUndefined();
-    expect(sliced.sections[0]?.expanded).toBe(true);
-    expect(sliced.sections[1]?.expanded).toBe(false);
+  it('多个 # 标题或纯深层（如 ####）标题均按实际最高级平铺拆抽屉', () => {
+    const multiH1 = '# 第一部分\n内容 1\n\n# 第二部分\n内容 2';
+    expect(sliceMarkdownForCard(multiH1)).toEqual({
+      sections: [
+        { title: '第一部分', content: '内容 1', expanded: false },
+        { title: '第二部分', content: '内容 2', expanded: false },
+      ],
+    });
+
+    const deepH4 = '#### 项 A\n说明 A\n\n##### 子项\n细节\n\n#### 项 B\n说明 B';
+    expect(sliceMarkdownForCard(deepH4)).toEqual({
+      sections: [
+        { title: '项 A', content: '说明 A\n\n**子项**\n细节', expanded: false },
+        { title: '项 B', content: '说明 B', expanded: false },
+      ],
+    });
   });
 
-  it('传入 hasHighlights 时不再重复提升 lead，且全部章节默认收起', () => {
-    const bodyA = 'A'.repeat(350);
-    const bodyB = 'B'.repeat(350);
-    const input = `短导语\n\n## 第一章\n${bodyA}\n\n## 第二章\n${bodyB}`;
-    const sliced = sliceMarkdownForCard(input, { hasHighlights: true });
-    expect(sliced.lead).toBeUndefined();
-    expect(sliced.sections.map((s) => s.title)).toEqual(['概述', '第一章', '第二章']);
-    expect(sliced.sections.every((s) => s.expanded === false)).toBe(true);
-  });
-
-  it('无多章节长文提取短首段作常显 lead，剩余进默认折叠面板', () => {
-    const rest = '长文正文内容'.repeat(150);
-    const sliced = sliceMarkdownForCard(`首段总结结论。\n\n${rest}`);
-    expect(sliced.lead).toBe('首段总结结论。');
-    expect(sliced.sections).toEqual([
-      { title: DEFAULT_PANEL_TITLE, content: rest, expanded: false },
-    ]);
-  });
-
-  it('代码块中的 ## 不被误判为章节标题', () => {
-    const code = `\`\`\`md\n## 假标题一\n${'x'.repeat(350)}\n## 假标题二\n${'y'.repeat(350)}\n\`\`\``;
+  it('代码块中的 # / ## 不被误判为章节标题', () => {
+    const code = '```md\n## 假标题一\n内容\n## 假标题二\n内容\n```';
     const sliced = sliceMarkdownForCard(code);
     expect(sliced.sections).toHaveLength(1);
-    expect(sliced.sections[0]?.title).toBe(DEFAULT_PANEL_TITLE);
+    expect(sliced.sections[0]).toMatchObject({
+      title: DEFAULT_PANEL_TITLE,
+      expanded: false,
+    });
   });
 });

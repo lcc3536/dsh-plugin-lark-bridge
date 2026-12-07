@@ -33,7 +33,6 @@ const t = ((key: keyof typeof zh) => zh[key]) as TranslateNS<typeof NS>;
 interface RenderOptions {
   readonly text?: string;
   readonly status?: 'info' | 'progress' | 'done' | 'question' | 'error';
-  readonly highlights?: string;
   readonly table?: {
     readonly columns: readonly {
       readonly key: string;
@@ -100,7 +99,6 @@ function cardProps(options: RenderOptions = {}): NotifyCardProps {
         text: options.text ?? '第一行\n第二行',
         ...(options.summary === undefined ? {} : { summary: options.summary }),
         ...(options.status === undefined ? {} : { status: options.status }),
-        ...(options.highlights === undefined ? {} : { highlights: options.highlights }),
         ...(options.table === undefined ? {} : { table: options.table }),
         ...(options.attachments === undefined ? {} : { attachments: options.attachments }),
         ...(options.taskId === undefined ? {} : { taskId: options.taskId }),
@@ -515,17 +513,15 @@ describe('NotifyCard 文案', () => {
     expect(html).toContain('aria-label="Open attachment a.pdf"');
   });
 
-  it('渲染语义状态标签与顶部高亮块（含仅 highlights 无正文）', () => {
+  it('渲染语义状态标签', () => {
     const html = render({
-      text: '',
+      text: '全部通过',
       summary: '登录重构完成',
       status: 'done',
-      highlights: '- 全部通过',
     });
     expect(html).toContain('data-dsh-lark-notify-status="done"');
     expect(html).toContain('已完成');
-    expect(html).toContain('data-dsh-lark-notify-highlights=""');
-    expect(html).toContain('- 全部通过');
+    expect(html).toContain('全部通过');
   });
 
   it('渲染原生表格（含仅 table 无正文）', () => {

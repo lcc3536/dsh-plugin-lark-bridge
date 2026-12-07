@@ -307,22 +307,21 @@ describe('buildNotifyNode 附件', () => {
     ).toBeNull();
   });
 
-  it('解析 status 与 highlights，且仅传 highlights 时也产出卡片', () => {
+  it('解析 status 与 summary', () => {
     const node = buildNotifyNode(
       contextOf([
         callEvent(1, 'lark_notify', {
           status: 'done',
           summary: '任务完成',
-          highlights: '- 已通过测试',
+          text: '- 已通过测试',
         }),
         resultEvent(2, '已发送给用户（消息 om_1）'),
       ]),
     );
     expect(node?.data).toEqual({
-      text: '',
+      text: '- 已通过测试',
       summary: '任务完成',
       status: 'done',
-      highlights: '- 已通过测试',
     });
   });
 

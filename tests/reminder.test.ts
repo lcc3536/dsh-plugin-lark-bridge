@@ -102,7 +102,7 @@ describe('BRIDGE_REMINDER', () => {
   it('提及任务时要求写成「名称 (id)」并给出缺失兜底', () => {
     expect(BRIDGE_REMINDER).toContain('向用户提及任务时写成「名称 (id)」');
     expect(BRIDGE_REMINDER).toContain('缺少名称时说明并给出 id');
-    expect(BRIDGE_REMINDER).toContain('lark_notify 带 task_id 时，插件在通知开头补写「名称 (id)」');
+    expect(BRIDGE_REMINDER).toContain('lark_notify 带 task_id 时，插件会自动补写「名称 (id)」');
   });
 
   it('说明注入类消息不是用户消息', () => {
