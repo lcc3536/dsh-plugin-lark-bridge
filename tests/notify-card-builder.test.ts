@@ -68,12 +68,18 @@ describe('buildCards', () => {
       icon: { tag: 'standard_icon', token: 'close_outlined' },
     });
 
-    const info = firstCard(buildCards({ summary: '普通通知', markdown: 'hi', status: 'info' }));
+    const info = firstCard(
+      buildCards({ summary: '普通通知', markdown: 'hi', status: 'info', highlights: '核心提示' }),
+    );
     expect(info.header).toMatchObject({
       template: 'wathet',
       icon: { tag: 'standard_icon', token: 'info_outlined' },
     });
     expect((info.header as { text_tag_list?: unknown }).text_tag_list).toBeUndefined();
+    expect((info.body as { elements: Array<Record<string, unknown>> }).elements[0]).toMatchObject({
+      tag: 'column_set',
+      background_style: 'wathet-50',
+    });
   });
 
   it('highlights 在顶部渲染为浅色常显高亮块，下方多章节长文按章节折叠', () => {
@@ -119,22 +125,30 @@ describe('buildCards', () => {
     expect(elements[0]).toMatchObject({ tag: 'column_set', background_style: 'orange-50' });
   });
 
-  it('taskArchived 为 true 时在顶栏追加灰色「已结束」胶囊', () => {
+  it('taskArchived 为 true 时接管为灰色终态主题、独占单个「已结束」胶囊并重写预览前缀', () => {
     const card = firstCard(
       buildCards({
         summary: '任务已归档',
         markdown: '全部完成',
+        highlights: '归档结论',
         status: 'done',
         taskLabel: '优化卡片 (task-1)',
         taskArchived: true,
       }),
     );
     expect(card.header).toMatchObject({
+      template: 'grey',
       subtitle: { content: '优化卡片 (task-1)' },
       text_tag_list: [
-        { tag: 'text_tag', text: { tag: 'plain_text', content: '已完成' }, color: 'green' },
         { tag: 'text_tag', text: { tag: 'plain_text', content: '已结束' }, color: 'neutral' },
       ],
+    });
+    expect((card.config as { summary?: { content: string } }).summary?.content).toBe(
+      '[已结束] 任务已归档 · 优化卡片 (task-1)',
+    );
+    expect((card.body as { elements: Array<Record<string, unknown>> }).elements[0]).toMatchObject({
+      tag: 'column_set',
+      background_style: 'grey-50',
     });
   });
 
@@ -156,7 +170,7 @@ describe('buildCards', () => {
     const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
     expect(elements[0]).toMatchObject({
       tag: 'table',
-      page_size: 5,
+      page_size: 10,
       rows: [
         { id: '1', name: 'P6', count: 3, state: [{ text: '完成', color: 'green' }] },
         { id: '2', name: 'P4', count: 5, state: [{ text: '失败', color: 'red' }] },

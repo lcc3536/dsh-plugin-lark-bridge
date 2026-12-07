@@ -45,7 +45,7 @@ const STATUS_THEMES: Record<NotifyStatus, StatusTheme> = {
   info: {
     template: 'wathet',
     icon: 'info_outlined',
-    highlightBg: 'grey-50',
+    highlightBg: 'wathet-50',
   },
   progress: {
     template: 'blue',
@@ -121,7 +121,7 @@ export interface CardInput {
   readonly table?: NotifyTable;
   /** 所属任务的显示名「<title> (<task id>)」；有值时写在副标题。 */
   readonly taskLabel?: string;
-  /** 关联任务是否已归档；为 true 时顶栏追加灰色「已结束」胶囊。 */
+  /** 关联任务是否已归档；为 true 时接管为灰色终态主题并仅显示单个「已结束」胶囊。 */
   readonly taskArchived?: boolean;
   /** 正文直接铺开、不加折叠面板；默认走智能切片与折叠。 */
   readonly plain?: boolean;
@@ -235,7 +235,7 @@ function tableBlockOf(table: NotifyTable): Record<string, unknown> {
   });
   return {
     tag: 'table',
-    page_size: 5,
+    page_size: 10,
     row_height: 'low',
     header_style: {
       text_align: 'left',
@@ -263,7 +263,6 @@ export function tableToMarkdown(table: NotifyTable): string {
 
 /** 卡片级布局与元信息选项。 */
 interface CardLayoutOptions {
-  readonly taskArchived?: boolean;
   readonly wide?: boolean;
 }
 
@@ -281,13 +280,6 @@ function cardWithElements(
       tag: 'text_tag',
       text: { tag: 'plain_text', content: theme.tagText },
       color: theme.tagColor,
-    });
-  }
-  if (options.taskArchived === true) {
-    tags.push({
-      tag: 'text_tag',
-      text: { tag: 'plain_text', content: '已结束' },
-      color: 'neutral',
     });
   }
   return {
@@ -487,14 +479,24 @@ function paginateElements(
  */
 export function buildCards(input: CardInput): Record<string, unknown>[] {
   const summary = oneLine(input.summary);
-  const theme = STATUS_THEMES[input.status ?? 'info'];
+  const baseTheme = STATUS_THEMES[input.status ?? 'info'];
+  const theme: StatusTheme =
+    input.taskArchived === true
+      ? {
+          ...baseTheme,
+          template: 'grey',
+          highlightBg: 'grey-50',
+          tagText: '已结束',
+          tagColor: 'neutral',
+          summaryPrefix: '[已结束]',
+        }
+      : baseTheme;
   const plain = input.plain === true;
   const cleanedHighlights =
     input.highlights !== undefined && input.highlights.trim() !== ''
       ? cleanMarkdownHeadings(input.highlights)
       : undefined;
   const layout: CardLayoutOptions = {
-    ...(input.taskArchived === true ? { taskArchived: true } : {}),
     ...(input.table !== undefined && input.table.columns.length >= 4 ? { wide: true } : {}),
   };
 

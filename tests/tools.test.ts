@@ -445,7 +445,7 @@ describe('sendNotification 任务关联', () => {
     expect(calls[0]?.options.input).toBe('修复登录 (task-1)\n\n进度 80%');
   });
 
-  it('卡片模式把任务名写进副标题，归档任务自动追加灰色「已结束」胶囊', async () => {
+  it('卡片模式把任务名写进副标题，归档任务独占灰色终态与单个「已结束」胶囊', async () => {
     const archivedResolver = async () => ({ ...TASK, archived: true });
     const { calls, result } = send(
       '正文',
@@ -460,12 +460,16 @@ describe('sendNotification 任务关联', () => {
       taskTitle: '修复登录',
     });
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
+    expect(card.header.template).toBe('grey');
     expect(card.header.subtitle.content).toBe('修复登录 (task-1)');
-    expect(card.header.text_tag_list).toContainEqual({
-      tag: 'text_tag',
-      text: { tag: 'plain_text', content: '已结束' },
-      color: 'neutral',
-    });
+    expect(card.header.text_tag_list).toEqual([
+      {
+        tag: 'text_tag',
+        text: { tag: 'plain_text', content: '已结束' },
+        color: 'neutral',
+      },
+    ]);
+    expect(card.config.summary.content).toBe('[已结束] 修复登录已完成 · 修复登录 (task-1)');
     expect(card.body.elements[0].content).toBe('正文');
   });
 
