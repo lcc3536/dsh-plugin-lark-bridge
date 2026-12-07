@@ -252,34 +252,36 @@ function extractTextFromContent(content: unknown): string {
   return parts.join('\n');
 }
 
-function parseLarkMessageXml(text: string):
-  | {
-      readonly messageId: string;
-      readonly replyTo?: string;
-      readonly hasQuote: boolean;
-      readonly chars: number;
-      readonly preview: string;
-    }
-  | undefined {
-  const open = /<lark-message\b([^>]*)>/.exec(text);
-  if (open === null) return undefined;
-  const attrs = open[1] ?? '';
-  const msgMatch = /message_id="([^"]+)"/.exec(attrs);
-  const messageId = msgMatch?.[1];
-  if (messageId === undefined || messageId === '') return undefined;
-  const replyMatch = /reply_to="([^"]+)"/.exec(attrs);
-  const replyTo = replyMatch?.[1];
-  const innerMatch = /<lark-message\b[^>]*>([\s\S]*?)<\/lark-message>/.exec(text);
-  const inner = innerMatch?.[1] ?? '';
-  const hasQuote = inner.includes('<quote');
-  const body = inner.replace(/<quote[\s\S]*?<\/quote>/g, '').trim();
-  return {
-    messageId,
-    ...(replyTo === undefined || replyTo === '' ? {} : { replyTo }),
-    hasQuote,
-    chars: body.length,
-    preview: previewText(body),
-  };
+interface ParsedLarkMessageXml {
+  readonly messageId: string;
+  readonly replyTo?: string;
+  readonly hasQuote: boolean;
+  readonly chars: number;
+  readonly preview: string;
+}
+
+function parseLarkMessagesXml(text: string): ParsedLarkMessageXml[] {
+  const results: ParsedLarkMessageXml[] = [];
+  const pattern = /<lark-message\b([^>]*)>([\s\S]*?)<\/lark-message>/g;
+  for (const match of text.matchAll(pattern)) {
+    const attrs = match[1] ?? '';
+    const msgMatch = /message_id="([^"]+)"/.exec(attrs);
+    const messageId = msgMatch?.[1]?.trim();
+    if (messageId === undefined || messageId === '') continue;
+    const replyMatch = /reply_to="([^"]+)"/.exec(attrs);
+    const replyTo = replyMatch?.[1]?.trim();
+    const inner = match[2] ?? '';
+    const hasQuote = inner.includes('<quote');
+    const body = inner.replace(/<quote[\s\S]*?<\/quote>/g, '').trim();
+    results.push({
+      messageId,
+      ...(replyTo === undefined || replyTo === '' ? {} : { replyTo }),
+      hasQuote,
+      chars: body.length,
+      preview: previewText(body),
+    });
+  }
+  return results;
 }
 
 function parseToolArguments(raw: unknown): {
@@ -663,28 +665,30 @@ export class ObservabilityLogger {
 
     if (type === 'user/message') {
       const text = extractTextFromContent(data.content);
-      const parsed = parseLarkMessageXml(text);
-      if (parsed === undefined) return;
+      const parsedList = parseLarkMessagesXml(text);
+      if (parsedList.length === 0) return;
       this.markDispatchSession(sessionId);
       const stats = this.turnStats.get(sessionId);
-      stats?.messageIds.add(parsed.messageId);
-      this.emit({
-        level: 'info',
-        source: 'bridge',
-        event: 'lark.msg.consumed',
-        ids: {
-          messageId: parsed.messageId,
-          sessionId,
-          sessionRole: 'dispatch',
-          ...(stats === undefined ? {} : { turn: stats.turn }),
-        },
-        data: {
-          ...(parsed.replyTo === undefined ? {} : { replyTo: parsed.replyTo }),
-          hasQuote: parsed.hasQuote,
-          chars: parsed.chars,
-          preview: parsed.preview,
-        },
-      });
+      for (const parsed of parsedList) {
+        stats?.messageIds.add(parsed.messageId);
+        this.emit({
+          level: 'info',
+          source: 'bridge',
+          event: 'lark.msg.consumed',
+          ids: {
+            messageId: parsed.messageId,
+            sessionId,
+            sessionRole: 'dispatch',
+            ...(stats === undefined ? {} : { turn: stats.turn }),
+          },
+          data: {
+            ...(parsed.replyTo === undefined ? {} : { replyTo: parsed.replyTo }),
+            hasQuote: parsed.hasQuote,
+            chars: parsed.chars,
+            preview: parsed.preview,
+          },
+        });
+      }
       return;
     }
 

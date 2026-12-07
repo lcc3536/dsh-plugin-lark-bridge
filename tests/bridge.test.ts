@@ -521,6 +521,7 @@ describe('EventBridge.handleEvent', () => {
     await Promise.all([forward, comment]);
     expect(inject).toHaveBeenCalledTimes(1);
     const text = String(inject.mock.calls[0]?.[0] ?? '');
+    expect(inject.mock.calls[0]?.[1]).toEqual(['om_forward', 'om_comment']);
     expect(text.match(/<lark-message /g)).toHaveLength(2);
     expect(text).toContain('<forwarded_messages message_id="om_forward"/>');
     expect(text).toContain('reply_to="om_forward"');

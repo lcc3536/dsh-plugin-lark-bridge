@@ -203,12 +203,8 @@ export function createLarkReactionClient(getCli: () => LarkCli): ReactionClient 
   };
 }
 
-/** 从 `<lark-message message_id="...">` 块文本提取 message_id。 */
-export function extractMessageIdFromBlock(text: string): string | undefined {
-  const match = /<lark-message\b[^>]*\bmessage_id="([^"]+)"/.exec(text);
-  const id = match?.[1]?.trim();
-  return id === undefined || id === '' ? undefined : id;
-}
+/** 重新导出 `<lark-message>` 块 message_id 提取函数，兼容既有引用。 */
+export { extractMessageIdFromBlock, extractMessageIdsFromBlock } from './message.ts';
 
 /**
  * 消息生命周期状态机与飞书表情轮转同步器。

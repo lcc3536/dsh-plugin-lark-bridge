@@ -10,7 +10,7 @@ import { EventBridge } from './bridge.ts';
 import { LarkCli, resolveNativeLarkCli } from './cli.ts';
 import { type PluginConfig, readConfig, statePath } from './config.ts';
 import { PLUGIN_LABEL } from './constants.ts';
-import { larkMessageIdOf } from './message.ts';
+import { larkMessageIdsOf } from './message.ts';
 import { readActiveTasks, resolveTask } from './notify-tasks.ts';
 import { LOG_RETENTION_DAYS, logDirForWorkspace, ObservabilityLogger } from './observability.ts';
 import { createHybridReactionClient } from './openapi-reactions.ts';
@@ -179,8 +179,9 @@ export function apply(ctx: Context, config?: unknown): void {
     const sessionId = agent.session?.id;
     if (typeof sessionId !== 'string' || sessionId === '') return decision;
     for (const message of decision.messages) {
-      const messageId = larkMessageIdOf(message);
-      if (messageId !== undefined) reactions.onProcessing(messageId, sessionId);
+      for (const messageId of larkMessageIdsOf(message)) {
+        reactions.onProcessing(messageId, sessionId);
+      }
     }
     return decision;
   });

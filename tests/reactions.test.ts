@@ -1,5 +1,14 @@
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { describe, expect, it, vi } from 'vitest';
 import { LarkCli } from '../src/cli.ts';
+import {
+  extractMessageIdsFromBlock,
+  LARK_SOURCE,
+  larkMessageIdOf,
+  larkMessageIdsOf,
+  larkSource,
+  REMINDER_SOURCE,
+} from '../src/message.ts';
 import {
   canTransition,
   createLarkReactionClient,
@@ -417,5 +426,149 @@ describe('createLarkReactionClient & helpers', () => {
         '<lark-message message_id="om_999" time="12:00">\nhi\n</lark-message>',
       ),
     ).toBe('om_999');
+    expect(
+      extractMessageIdsFromBlock(
+        [
+          '<lark-message message_id="om_1" time="11:48">\n转发内容\n</lark-message>',
+          '<lark-message message_id="om_2" reply_to="om_1" time="11:48">\n评论\n</lark-message>',
+          '<lark-message message_id="om_1" time="11:48">\n重复ID\n</lark-message>',
+        ].join('\n'),
+      ),
+    ).toEqual(['om_1', 'om_2']);
+    expect(extractMessageIdsFromBlock('plain text without tags')).toEqual([]);
+  });
+
+  it('handles larkSource and larkMessageIdsOf for single, batch, legacy, and non-lark messages', () => {
+    expect(larkSource()).toEqual({ kind: 'lark-bridge' });
+    expect(larkSource('')).toEqual({ kind: 'lark-bridge' });
+    expect(larkSource(' om_1 ')).toEqual({
+      kind: 'lark-bridge',
+      messageId: 'om_1',
+      messageIds: ['om_1'],
+    });
+    expect(larkSource(['om_1', 'om_2', 'om_1', ''])).toEqual({
+      kind: 'lark-bridge',
+      messageIds: ['om_1', 'om_2'],
+    });
+
+    const batchMsg = createUserMessage({
+      content: [{ type: 'text', text: 'merged' }],
+      source: larkSource(['om_a', 'om_b']),
+    });
+    expect(larkMessageIdsOf(batchMsg)).toEqual(['om_a', 'om_b']);
+    expect(larkMessageIdOf(batchMsg)).toBe('om_a');
+
+    const legacySingleSourceMsg = createUserMessage({
+      content: [{ type: 'text', text: 'legacy' }],
+      source: { kind: 'lark-bridge', messageId: 'om_legacy' },
+    });
+    expect(larkMessageIdsOf(legacySingleSourceMsg)).toEqual(['om_legacy']);
+
+    const xmlFallbackMsg = createUserMessage({
+      content: [
+        {
+          type: 'text',
+          text: [
+            '<lark-message message_id="om_x1" time="11:48">\nfirst\n</lark-message>',
+            '<lark-message message_id="om_x2" reply_to="om_x1" time="11:48">\nsecond\n</lark-message>',
+          ].join('\n'),
+        },
+        {
+          type: 'text',
+          text: '<lark-message message_id="om_x2" time="11:48">\ndup\n</lark-message>',
+        },
+      ],
+      source: LARK_SOURCE,
+    });
+    expect(larkMessageIdsOf(xmlFallbackMsg)).toEqual(['om_x1', 'om_x2']);
+
+    const reminderMsg = createUserMessage({
+      content: [{ type: 'text', text: '<lark-message message_id="om_ignored">x</lark-message>' }],
+      source: REMINDER_SOURCE,
+    });
+    expect(larkMessageIdsOf(reminderMsg)).toEqual([]);
+    expect(larkMessageIdOf(reminderMsg)).toBeUndefined();
+
+    const nonLarkMsg = createUserMessage({
+      content: [{ type: 'text', text: '<lark-message message_id="om_other">x</lark-message>' }],
+      source: { kind: 'human' },
+    });
+    expect(larkMessageIdsOf(nonLarkMsg)).toEqual([]);
+  });
+
+  it('transitions every message in a multi-message batch without leaving any stuck in QUEUED', async () => {
+    const { client } = createFakeClient();
+    const tracker = new MessageReactionTracker({
+      client,
+      logger: { warn: vi.fn() },
+      retainTerminalMs: 0,
+      queuedSyncDelayMs: 0,
+    });
+
+    // 同批 2 条消息（复现转发 + 评论场景）
+    tracker.onReceived('om_fwd');
+    tracker.onReceived('om_cmt');
+    tracker.onQueued('om_fwd', 's1');
+    tracker.onQueued('om_cmt', 's1');
+    tracker.onTurnStart('s1');
+
+    const merged = createUserMessage({
+      content: [
+        {
+          type: 'text',
+          text: [
+            '<lark-message message_id="om_fwd" time="11:48">\nsentry\n</lark-message>',
+            '<lark-message message_id="om_cmt" reply_to="om_fwd" time="11:48">\n看看这两个\n</lark-message>',
+          ].join('\n'),
+        },
+      ],
+      source: larkSource(['om_fwd', 'om_cmt']),
+    });
+    for (const id of larkMessageIdsOf(merged)) {
+      tracker.onProcessing(id, 's1');
+    }
+    expect(tracker.getState('om_fwd')).toBe('PROCESSING');
+    expect(tracker.getState('om_cmt')).toBe('PROCESSING');
+
+    // 派发 + 回复 + 结束轮次：两条都同步进入 DISPATCHED
+    tracker.onDispatched('s1');
+    tracker.onReplied('s1');
+    tracker.onTurnEnd('s1', 'completed');
+    await tracker.flush();
+
+    expect(tracker.getState('om_fwd')).toBe('DISPATCHED');
+    expect(tracker.getState('om_cmt')).toBe('DISPATCHED');
+
+    // 批次 A 处理期间，批次 B 排队等待下一轮：批次 A 正常结束不应误伤批次 B 的 QUEUED
+    tracker.onReceived('om_a1');
+    tracker.onReceived('om_a2');
+    tracker.onQueued('om_a1', 's2');
+    tracker.onQueued('om_a2', 's2');
+    tracker.onProcessing('om_a1', 's2');
+    tracker.onProcessing('om_a2', 's2');
+
+    tracker.onReceived('om_b1');
+    tracker.onReceived('om_b2');
+    tracker.onQueued('om_b1', 's2');
+    tracker.onQueued('om_b2', 's2');
+
+    tracker.onReplied('s2');
+    tracker.onTurnEnd('s2', 'completed');
+    await tracker.flush();
+
+    expect(tracker.getState('om_a1')).toBe('DONE');
+    expect(tracker.getState('om_a2')).toBe('DONE');
+    expect(tracker.getState('om_b1')).toBe('QUEUED');
+    expect(tracker.getState('om_b2')).toBe('QUEUED');
+
+    // 下一轮消费批次 B 并异常结束 -> 批次 B 全部进入 FAILED
+    tracker.onTurnStart('s2');
+    tracker.onProcessing('om_b1', 's2');
+    tracker.onProcessing('om_b2', 's2');
+    tracker.onTurnEnd('s2', 'error');
+    await tracker.flush();
+
+    expect(tracker.getState('om_b1')).toBe('FAILED');
+    expect(tracker.getState('om_b2')).toBe('FAILED');
   });
 });

@@ -308,4 +308,44 @@ describe('ObservabilityLogger', () => {
     expect(readJsonl(join(dirA, 'logs', 'events-2026-12-06.jsonl'))).toHaveLength(1);
     expect(readJsonl(join(dirB, 'logs', 'events-2026-12-06.jsonl'))).toHaveLength(1);
   });
+
+  it('合批 user/message 包含多个 <lark-message> 块时逐条记录 consumed 并汇总到 turn.end', () => {
+    const logDir = join(makeTempDir(), 'logs');
+    let nowMs = new Date(2026, 11, 7, 11, 48, 20, 0).getTime();
+    const obs = new ObservabilityLogger({
+      logDir,
+      now: () => new Date(nowMs),
+      isDispatchSession: (id) => id === 'session-dispatch',
+    });
+
+    obs.recordSessionEvent('session-dispatch', { type: 'turn/start', data: { turn: 146 } });
+    obs.recordSessionEvent('session-dispatch', {
+      type: 'user/message',
+      data: {
+        content: [
+          {
+            type: 'text',
+            text: [
+              '<lark-message message_id="om_fwd" time="2026-12-07 11:48:18">\n转发的 Sentry 链接\n</lark-message>',
+              '<lark-message message_id="om_cmt" reply_to="om_fwd" time="2026-12-07 11:48:18">\n你能打开并查看这两个 sentry 么\n</lark-message>',
+            ].join('\n'),
+          },
+        ],
+      },
+    });
+    nowMs += 5000;
+    obs.recordSessionEvent('session-dispatch', {
+      type: 'turn/end',
+      data: { reason: { kind: 'completed' } },
+    });
+
+    const events = readJsonl(join(logDir, 'events-2026-12-07.jsonl'));
+    const consumed = events.filter((item) => item.event === 'lark.msg.consumed');
+    expect(consumed).toHaveLength(2);
+    expect(consumed.map((item) => item.ids?.messageId)).toEqual(['om_fwd', 'om_cmt']);
+    expect(consumed[1]?.data?.replyTo).toBe('om_fwd');
+
+    const turnEnd = events.find((item) => item.event === 'turn.end');
+    expect(turnEnd?.ids?.messageIds).toEqual(['om_fwd', 'om_cmt']);
+  });
 });

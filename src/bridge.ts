@@ -400,7 +400,7 @@ export class EventBridge {
       try {
         const result = await this.deps.sessions.inject(
           text,
-          batch.length === 1 ? batch[0]?.id : undefined,
+          batch.map((item) => item.id),
         );
         for (const item of batch) {
           this.deps.reactions?.onQueued(item.id, result.sessionId);

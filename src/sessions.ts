@@ -394,9 +394,10 @@ export class SessionManager {
   /**
    * 把一段飞书消息块注入桥接会话。
    * @param block - 已格式化的 `<lark-message>` 块。
+   * @param messageIds - 本批包含的飞书 message_id（单条或数组）。
    * @returns 注入目标与会话是否新建。
    */
-  async inject(block: string, messageId?: string): Promise<InjectionResult> {
+  async inject(block: string, messageIds?: string | readonly string[]): Promise<InjectionResult> {
     try {
       const config = this.deps.getConfig();
       if (config.workspaceRoot === '') {
@@ -412,7 +413,7 @@ export class SessionManager {
       }
       const message = createUserMessage({
         content: [{ type: 'text', text: block }],
-        source: larkSource(messageId),
+        source: larkSource(messageIds),
       });
       if (this.deliver(agent, message) !== 'followup') {
         await settleSteering(agent as SteeringAgent, message, {

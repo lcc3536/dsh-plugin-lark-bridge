@@ -671,4 +671,19 @@ describe('新建会话的预设配置', () => {
     await sessions.inject('hi');
     expect(presetsList).not.toHaveBeenCalled();
   });
+
+  it('注入单条与合批消息时在 source 中完整保留 messageIds', async () => {
+    const { sessions, followups } = await setup();
+    await sessions.inject('单条块', ['om_single']);
+    await sessions.inject('合批块', ['om_1', 'om_2']);
+    expect(followups[0]?.source).toEqual({
+      kind: 'lark-bridge',
+      messageId: 'om_single',
+      messageIds: ['om_single'],
+    });
+    expect(followups[1]?.source).toEqual({
+      kind: 'lark-bridge',
+      messageIds: ['om_1', 'om_2'],
+    });
+  });
 });
