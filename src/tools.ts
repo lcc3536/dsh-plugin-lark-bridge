@@ -8,7 +8,13 @@ import { type Attachment, AttachmentError, resolveAttachments } from './attachme
 import type { LarkCli } from './cli.ts';
 import { MAX_MESSAGE_CHARS, NOTIFY_TOOL_NAME } from './constants.ts';
 import { BridgeError } from './errors.ts';
-import { buildCards, titleLine } from './notify-card.ts';
+import {
+  buildCards,
+  isNotifyStatus,
+  NOTIFY_STATUSES,
+  type NotifyStatus,
+  titleLine,
+} from './notify-card.ts';
 import type { ResolvedTask } from './notify-tasks.ts';
 import type { Agent, ToolDefinition, ToolRunContext } from './types.ts';
 import { describeError } from './utils.ts';
@@ -52,12 +58,12 @@ export interface NotifyToolDeps extends NotifyDeps {
   readonly onDelivered?: (sessionId: string) => void;
 }
 
-/** 参数 schema：`text` 必填，其余可选。 */
+/** 参数 schema：`text`、`highlights`、`attachments` 至少提供一个，其余可选。 */
 export const NOTIFY_ARGS_SCHEMA = z.object({
   text: z
     .string()
     .describe(
-      '要发送给用户的 Markdown 正文；text 模式超过单条上限时插件自动改发卡片；带 attachments 时可省略',
+      '要发送给用户的 Markdown 正文；text 模式超过单条上限时插件自动改发卡片；带 highlights 或 attachments 时可省略',
     )
     .optional(),
   attachments: z
@@ -70,10 +76,25 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
   mode: z
     .enum(['text', 'card'])
     .describe(
-      'text（默认）发送渲染 Markdown 的普通消息；card 发送卡片：summary 常显，text 的完整 Markdown 默认收起',
+      'text（默认）发送渲染 Markdown 的普通消息；card 发送卡片：summary 常显，text 短文直出、长文自动分章节折叠',
     )
     .optional(),
-  summary: z.string().describe('card 模式必填：一句总结，例如「xxx 任务需要确认」').optional(),
+  summary: z
+    .string()
+    .describe('card 模式必填（仅传 highlights 时可省略）：一句总结，例如「xxx 任务需要确认」')
+    .optional(),
+  status: z
+    .enum(NOTIFY_STATUSES)
+    .describe(
+      '通知语义状态：info（常规）/ progress（进展）/ done（已完成）/ question（待确认）/ error（异常或阻塞）；卡片模式下自动映射顶栏颜色、图标、状态胶囊与会话列表预览',
+    )
+    .optional(),
+  highlights: z
+    .string()
+    .describe(
+      '卡片顶部常显的核心结论或待确认问题（3-5 行 Markdown，不折叠）；传入且未显式指定 mode=text 时自动以卡片发送',
+    )
+    .optional(),
   task_id: z
     .string()
     .describe('关联的任务 id；插件在通知开头补写「名称 (id)」，text 里不要重复')
@@ -136,18 +157,33 @@ function outgoingOf(
   text: string,
   summary: string | undefined,
   taskLabel: string | undefined,
+  status: NotifyStatus | undefined,
+  highlights: string | undefined,
 ): Outgoing[] {
-  if (text.trim() === '') return [];
+  const hasText = text.trim() !== '';
+  const hasHighlights = highlights !== undefined && highlights.trim() !== '';
+  if (!hasText && !hasHighlights) return [];
   const cardOf = (title: string, plain: boolean): Outgoing[] =>
     buildCards({
       summary: title,
       markdown: text,
+      ...(status === undefined ? {} : { status }),
+      ...(hasHighlights ? { highlights } : {}),
       ...(taskLabel === undefined ? {} : { taskLabel }),
       ...(plain ? { plain: true } : {}),
     }).map((card) => ({ type: 'interactive', body: JSON.stringify(card) }));
-  if (mode === 'card') return cardOf(summary ?? '', false);
-  const full = taskLabel === undefined ? text : `${taskLabel}\n\n${text}`;
-  if (full.length > MAX_MESSAGE_CHARS) return cardOf(titleLine(text), true);
+  if (mode === 'card') {
+    const resolvedTitle = summary ?? titleLine(highlights ?? text);
+    return cardOf(resolvedTitle, false);
+  }
+  const combined =
+    hasHighlights && hasText
+      ? `${highlights}\n\n${text}`
+      : hasHighlights
+        ? (highlights ?? '')
+        : text;
+  const full = taskLabel === undefined ? combined : `${taskLabel}\n\n${combined}`;
+  if (full.length > MAX_MESSAGE_CHARS) return cardOf(titleLine(combined), true);
   return [{ type: 'post', body: full }];
 }
 
@@ -197,8 +233,11 @@ export async function sendNotification(
     return failure('invalid-attachments', 'attachments 必须是路径字符串数组');
   }
   const attachmentPaths = (rawAttachments ?? []) as string[];
-  if (text.trim() === '' && attachmentPaths.length === 0) {
-    return failure('invalid-args', 'text 与 attachments 至少要给出一个');
+  const highlightsArg = readOptionalText(record, 'highlights', 'invalid-highlights');
+  if (highlightsArg.error !== undefined) return highlightsArg.error;
+  const highlights = highlightsArg.value;
+  if (text.trim() === '' && highlights === undefined && attachmentPaths.length === 0) {
+    return failure('invalid-args', 'text、highlights 与 attachments 至少要给出一个');
   }
   const reply = readOptionalText(record, 'reply_to', 'invalid-reply-to');
   if (reply.error !== undefined) return reply.error;
@@ -206,10 +245,22 @@ export async function sendNotification(
   if (rawMode !== undefined && rawMode !== 'text' && rawMode !== 'card') {
     return failure('invalid-mode', 'mode 只能是 text 或 card');
   }
-  const mode = rawMode === 'card' ? 'card' : 'text';
+  const rawStatus = record['status'];
+  if (rawStatus !== undefined && !isNotifyStatus(rawStatus)) {
+    return failure('invalid-status', `status 只能是 ${NOTIFY_STATUSES.join(' / ')}`);
+  }
+  const status: NotifyStatus | undefined = rawStatus;
+  // 传入 highlights 且未显式指定 mode=text 时自动以卡片发送，确保顶部高亮区生效。
+  const mode: 'text' | 'card' =
+    rawMode === 'card' || (rawMode === undefined && highlights !== undefined) ? 'card' : 'text';
   const summary = readOptionalText(record, 'summary', 'invalid-summary');
   if (summary.error !== undefined) return summary.error;
-  if (mode === 'card' && text.trim() !== '' && summary.value === undefined) {
+  if (
+    rawMode === 'card' &&
+    text.trim() !== '' &&
+    highlights === undefined &&
+    summary.value === undefined
+  ) {
     return failure('invalid-summary', 'card 模式必须提供非空 summary');
   }
   const taskArg = readOptionalText(record, 'task_id', 'invalid-task-id');
@@ -237,6 +288,8 @@ export async function sendNotification(
       text,
       summary.value,
       task === undefined ? undefined : `${task.title} (${task.id})`,
+      status,
+      highlights,
     ),
     ...attachments.map(
       (attachment): Outgoing => ({
@@ -314,7 +367,7 @@ export function buildNotifyTool(deps: NotifyToolDeps): ToolDefinition {
   return {
     name: NOTIFY_TOOL_NAME,
     description:
-      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息；正文按 Markdown 渲染，mode 为 card 时发送卡片，summary 常显、text 的完整 Markdown 默认收起；attachments 按顺序逐个发送本地文件，图片按图片消息、其余按文件消息，最多 10 个；task_id 关联任务，插件在通知开头补写任务名。成功返回第一条消息标识与已发附件条数。',
+      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息；正文按 Markdown 渲染，mode 为 card 或传入 highlights 时发送卡片（summary 常显、status 映射顶栏主题色与状态标签、highlights 顶部高亮常显、text 短文直出、长文自动分章节折叠）；attachments 按顺序逐个发送本地文件，图片按图片消息、其余按文件消息，最多 10 个；task_id 关联任务，插件在通知开头补写任务名。成功返回第一条消息标识与已发附件条数。',
     parameters: parametersOf(NOTIFY_ARGS_SCHEMA),
     output: {
       schema: {

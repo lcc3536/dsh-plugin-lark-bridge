@@ -32,6 +32,8 @@ const t = ((key: keyof typeof zh) => zh[key]) as TranslateNS<typeof NS>;
 
 interface RenderOptions {
   readonly text?: string;
+  readonly status?: 'info' | 'progress' | 'done' | 'question' | 'error';
+  readonly highlights?: string;
   readonly sessionId?: string;
   readonly sessionTitle?: string;
   readonly sessionDisplayTitle?: string;
@@ -89,6 +91,8 @@ function cardProps(options: RenderOptions = {}): NotifyCardProps {
       data: {
         text: options.text ?? '第一行\n第二行',
         ...(options.summary === undefined ? {} : { summary: options.summary }),
+        ...(options.status === undefined ? {} : { status: options.status }),
+        ...(options.highlights === undefined ? {} : { highlights: options.highlights }),
         ...(options.attachments === undefined ? {} : { attachments: options.attachments }),
         ...(options.taskId === undefined ? {} : { taskId: options.taskId }),
         ...(options.taskTitle === undefined ? {} : { taskTitle: options.taskTitle }),
@@ -468,6 +472,11 @@ describe('NotifyCard 文案', () => {
       'notify.expand',
       'notify.attachments',
       'notify.openAttachment',
+      'notify.status.info',
+      'notify.status.progress',
+      'notify.status.done',
+      'notify.status.question',
+      'notify.status.error',
       'notify.copy',
       'notify.copied',
       'notify.footnotes',
@@ -495,5 +504,18 @@ describe('NotifyCard 文案', () => {
     expect(html).toContain('Archived');
     expect(html).toContain('Attachments');
     expect(html).toContain('aria-label="Open attachment a.pdf"');
+  });
+
+  it('渲染语义状态标签与顶部高亮块（含仅 highlights 无正文）', () => {
+    const html = render({
+      text: '',
+      summary: '登录重构完成',
+      status: 'done',
+      highlights: '- 全部通过',
+    });
+    expect(html).toContain('data-dsh-lark-notify-status="done"');
+    expect(html).toContain('已完成');
+    expect(html).toContain('data-dsh-lark-notify-highlights=""');
+    expect(html).toContain('- 全部通过');
   });
 });

@@ -11,6 +11,7 @@ import {
   IconPaperPlaneOutlineRegular,
   MarkdownText,
   Tag,
+  type TagTone,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
@@ -18,7 +19,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import { useMemo, useState } from 'react';
 import './notify-card.css';
 import type { BridgeKey } from './locales.ts';
-import { fileNameOf, type NotifyCardData } from './notify-node.ts';
+import { fileNameOf, type NotifyCardData, type NotifyCardStatus } from './notify-node.ts';
 import { type TaskStatusController, useActiveTasks } from './task-status-controller.ts';
 
 /** 宿主工作区快照类型。 */
@@ -67,6 +68,11 @@ const FALLBACK: Partial<Record<BridgeKey, string>> = {
   'notify.openAttachment': 'Open attachment',
   'notify.archived': 'Archived',
   'notify.ended': 'Ended',
+  'notify.status.info': 'Info',
+  'notify.status.progress': 'Progress',
+  'notify.status.done': 'Done',
+  'notify.status.question': 'Needs input',
+  'notify.status.error': 'Error',
   'notify.copy': 'Copy',
   'notify.copied': 'Copied',
   'notify.footnotes': 'Footnotes',
@@ -106,6 +112,17 @@ function resolveSessionState(
 const EMPTY_SESSIONS_SNAPSHOT: SessionListSnapshotLike = { byId: {} };
 const FALLBACK_USE_SESSIONS: UseSessionsLike = (selector) => selector(EMPTY_SESSIONS_SNAPSHOT);
 
+/** 非 info 语义状态对应的标签色调与文案键。 */
+const STATUS_BADGES: Record<
+  Exclude<NotifyCardStatus, 'info'>,
+  { readonly key: BridgeKey; readonly tone: TagTone }
+> = {
+  progress: { key: 'notify.status.progress', tone: 'info' },
+  done: { key: 'notify.status.done', tone: 'success' },
+  question: { key: 'notify.status.question', tone: 'warning' },
+  error: { key: 'notify.status.error', tone: 'danger' },
+};
+
 /** 渲染通知卡片：顶部热区切换正文折叠，标题下方常显任务与会话行，底部 footer 常显附件。 */
 export function NotifyCard({
   node,
@@ -116,7 +133,11 @@ export function NotifyCard({
   taskStatus,
   t,
 }: NotifyCardProps) {
-  const { text, summary, attachments, taskId, taskTitle, sessionId } = node.data;
+  const { text, summary, status, highlights, attachments, taskId, taskTitle, sessionId } =
+    node.data;
+  const statusBadge = status !== undefined && status !== 'info' ? STATUS_BADGES[status] : undefined;
+  const hasHighlights = highlights !== undefined && highlights.trim() !== '';
+  const hasText = text.trim() !== '';
   const attachmentPaths = attachments ?? [];
   const [expanded, setExpanded] = useState(true);
   const activeTasks = useActiveTasks(taskStatus);
@@ -192,6 +213,11 @@ export function NotifyCard({
               {summary}
             </span>
           )}
+          {statusBadge === undefined ? null : (
+            <span className="dsh-lark-notify-status" data-dsh-lark-notify-status={status}>
+              <Tag tone={statusBadge.tone}>{translate(t, statusBadge.key)}</Tag>
+            </span>
+          )}
           <IconChevronDownOutlineRegular size={12} className="dsh-lark-notify-toggle-icon" />
         </button>
         {taskDisplayText === undefined && sessionDisplayText === undefined ? null : (
@@ -253,9 +279,18 @@ export function NotifyCard({
           </div>
         )}
       </div>
-      {expanded && text.trim() !== '' ? (
+      {expanded && (hasHighlights || hasText) ? (
         <div className="dsh-lark-notify-body" data-text-interaction-source="">
-          <MarkdownText text={text} labels={labels} variant="compact" />
+          {hasHighlights ? (
+            <div
+              className="dsh-lark-notify-highlights"
+              data-dsh-lark-notify-highlights=""
+              data-status={status ?? 'info'}
+            >
+              <MarkdownText text={highlights} labels={labels} variant="compact" />
+            </div>
+          ) : null}
+          {hasText ? <MarkdownText text={text} labels={labels} variant="compact" /> : null}
         </div>
       ) : null}
       {attachmentPaths.length === 0 ? null : (

@@ -203,10 +203,39 @@ describe('sendNotification 卡片模式', () => {
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.schema).toBe('2.0');
     expect(card.header.title.content).toBe('xxx 任务已完成');
-    const panel = card.body.elements[0];
-    expect(panel.tag).toBe('collapsible_panel');
-    expect(panel.expanded).toBe(false);
-    expect(panel.elements[0]).toEqual({ tag: 'markdown', content: '# 标题\n\n正文' });
+    expect(card.body.elements[0]).toEqual({ tag: 'markdown', content: '**标题**\n\n正文' });
+  });
+
+  it('card 模式透传 status 与 highlights，并支持仅传 highlights 自动以卡片发送', async () => {
+    const { result, calls } = send(
+      {
+        highlights: '- 完成 P1/P2/P3\n- 请验收',
+        status: 'done',
+      },
+      'ou_1',
+    );
+    await expect(result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
+    expect(calls[0]?.args).toContain('interactive');
+    const card = JSON.parse(calls[0]?.options.input ?? '{}');
+    expect(card.header.template).toBe('green');
+    expect(card.header.title.content).toBe('- 完成 P1/P2/P3');
+    expect(card.body.elements[0]).toMatchObject({
+      tag: 'column_set',
+      background_style: 'green-50',
+    });
+  });
+
+  it('status 或 highlights 非法时拒绝发送', async () => {
+    const badStatus = send('正文', 'ou_1', undefined, { status: 'urgent' });
+    await expect(badStatus.result).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'invalid-status' },
+    });
+    const badHighlights = send('正文', 'ou_1', undefined, { highlights: '   ' });
+    await expect(badHighlights.result).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'invalid-highlights' },
+    });
   });
 
   it('card 模式缺少 summary 或 mode 非法时拒绝', async () => {
@@ -280,7 +309,7 @@ describe('sendNotification 超长文本模式', () => {
       expect.stringMatching(/^lark-notify-/),
     ]);
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
-    expect(card.header.title.content).toMatch(/^## 长报告（1\/\d+）$/);
+    expect(card.header.title.content).toMatch(/^长报告（1\/\d+）$/);
     expect(card.body.elements[0].tag).toBe('markdown');
     expect(card.body.elements).toHaveLength(1);
     expect((card.body.elements[0] as { content: string }).content.startsWith('## 长报告')).toBe(
@@ -306,7 +335,7 @@ describe('sendNotification 超长文本模式', () => {
     await result;
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.header.subtitle.content).toBe('修复登录 (task-1)');
-    expect(card.header.title.content).toMatch(/^## 长报告（1\/\d+）$/);
+    expect(card.header.title.content).toMatch(/^长报告（1\/\d+）$/);
     expect(card.body.elements).toHaveLength(1);
     expect((card.body.elements[0] as { content: string }).content.startsWith('## 长报告')).toBe(
       true,
@@ -372,7 +401,7 @@ describe('sendNotification 任务关联', () => {
     await result;
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.header.subtitle.content).toBe('修复登录 (task-1)');
-    expect(card.body.elements[0].elements[0].content).toBe('正文');
+    expect(card.body.elements[0].content).toBe('正文');
   });
 
   it('任务不存在或已结束时报错且不发送', async () => {

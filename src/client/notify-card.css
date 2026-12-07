@@ -178,6 +178,23 @@
 }
 
 .dsh-lark-notify-archived,
-.dsh-lark-notify-ended {
+.dsh-lark-notify-ended,
+.dsh-lark-notify-status {
   flex: none;
+}
+
+.dsh-lark-notify-highlights {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-md, 6px);
+  border-inline-start: 3px solid var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.08));
+}
+
+.dsh-lark-notify-highlights:last-child {
+  margin-bottom: 0;
+}
+
+.dsh-lark-notify-highlights > [data-markdown-variant="compact"] {
+  color: var(--dsw-alias-label-primary);
 }

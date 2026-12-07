@@ -21,15 +21,102 @@ function markdownOf(card: Record<string, unknown>): string {
 }
 
 describe('buildCards', () => {
-  it('短内容生成一张 Card 2.0：标题是总结，面板默认收起', () => {
+  it('短内容生成一张 Card 2.0：清洗标题后直接铺开，不加折叠面板', () => {
     const cards = buildCards({ summary: '任务已完成', markdown: '# 结果\n\n全部通过' });
     expect(cards).toHaveLength(1);
     const card = firstCard(cards);
     expect(card).toMatchObject({ schema: '2.0' });
     expect((card.header as { title: { content: string } }).title.content).toBe('任务已完成');
-    const panel = (card.body as { elements: Array<Record<string, unknown>> }).elements[0];
-    expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false });
-    expect(markdownOf(card)).toBe('# 结果\n\n全部通过');
+    const first = (card.body as { elements: Array<Record<string, unknown>> }).elements[0];
+    expect(first).toEqual({ tag: 'markdown', content: '**结果**\n\n全部通过' });
+  });
+
+  it('语义状态映射到对应顶栏颜色、图标、状态标签与会话列表预览', () => {
+    const done = firstCard(
+      buildCards({
+        summary: '登录重构完成',
+        markdown: 'ok',
+        status: 'done',
+        taskLabel: '重构 (task-1)',
+      }),
+    );
+    expect(done.header).toMatchObject({
+      template: 'green',
+      icon: { tag: 'standard_icon', token: 'done_outlined' },
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: '已完成' }, color: 'green' },
+      ],
+    });
+    expect((done.config as { summary?: { content: string } }).summary?.content).toBe(
+      '[已完成] 登录重构完成 · 重构 (task-1)',
+    );
+
+    const question = firstCard(
+      buildCards({ summary: '确认方案', markdown: '选 A 还是 B？', status: 'question' }),
+    );
+    expect(question.header).toMatchObject({
+      template: 'orange',
+      icon: { tag: 'standard_icon', token: 'warning_outlined' },
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: '待确认' }, color: 'orange' },
+      ],
+    });
+
+    const err = firstCard(buildCards({ summary: '构建失败', markdown: 'exit 1', status: 'error' }));
+    expect(err.header).toMatchObject({
+      template: 'red',
+      icon: { tag: 'standard_icon', token: 'close_outlined' },
+    });
+
+    const info = firstCard(buildCards({ summary: '普通通知', markdown: 'hi', status: 'info' }));
+    expect(info.header).toMatchObject({
+      template: 'wathet',
+      icon: { tag: 'standard_icon', token: 'info_outlined' },
+    });
+    expect((info.header as { text_tag_list?: unknown }).text_tag_list).toBeUndefined();
+  });
+
+  it('highlights 在顶部渲染为浅色常显高亮块，下方多章节长文按章节折叠', () => {
+    const longA = '详情 A '.repeat(80);
+    const longB = '详情 B '.repeat(80);
+    const card = firstCard(
+      buildCards({
+        summary: '第一波优化完成',
+        status: 'done',
+        highlights: '- 已完成 P1/P2/P3\n- 单测全绿',
+        markdown: `## 改动文件\n${longA}\n\n## 测试结果\n${longB}`,
+      }),
+    );
+    const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+    expect(elements).toHaveLength(3);
+    expect(elements[0]).toMatchObject({
+      tag: 'column_set',
+      background_style: 'green-50',
+    });
+    expect(elements[1]).toMatchObject({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { content: '改动文件' } },
+    });
+    expect(elements[2]).toMatchObject({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { content: '测试结果' } },
+    });
+  });
+
+  it('仅传 highlights 且正文为空时只渲染顶部高亮块', () => {
+    const card = firstCard(
+      buildCards({
+        summary: '请确认',
+        status: 'question',
+        highlights: '确认是否发布？',
+        markdown: '',
+      }),
+    );
+    const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+    expect(elements).toHaveLength(1);
+    expect(elements[0]).toMatchObject({ tag: 'column_set', background_style: 'orange-50' });
   });
 
   it('带任务名时写进副标题，不带时没有副标题', () => {
@@ -109,8 +196,8 @@ describe('buildCards', () => {
 });
 
 describe('titleLine', () => {
-  it('取第一个非空行并去掉首尾空白', () => {
-    expect(titleLine('\n\n  ## 结论  \n正文')).toBe('## 结论');
+  it('取第一个非空行并剥离前导标题标记与首尾空白', () => {
+    expect(titleLine('\n\n  ## 结论  \n正文')).toBe('结论');
   });
 
   it('跳过空行与纯空白行', () => {

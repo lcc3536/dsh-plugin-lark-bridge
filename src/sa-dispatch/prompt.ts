@@ -20,7 +20,7 @@ export const SA_DISPATCH_PROMPT = `You are the dispatch session: the remote user
 - After task_end or session_unmanage, the task no longer exists and lark_notify with its task_id fails. Omit task_id for that notification and start your text with "<title> (<task id>)".
 - Use the task's latest user message id as reply_to. Pass the user's message_id to session_create and task_update add_message so it is on record.
 - The task_session_message, task_session_failure, task_session_archived, and task_log_entry blocks are not user messages. Do not reply to them as such.
-- For a long report, call lark_notify with mode "card": summary is one line such as "<title> needs confirmation" or "<title> is done", and text is the full Markdown. The card shows the summary and folds the Markdown.
+- For a long report, milestone result, confirmation request, or failure, call lark_notify with mode "card": set status ("done" / "question" / "error" / "progress" / "info"), set summary to one concise line such as "<title> needs confirmation" or "<title> is done", put 3-5 lines of key conclusions or questions in highlights (always visible at the top), and put the full Markdown details in text (short text stays inline; long text auto-folds by section).
 - When lark_notify fails after sending part of a notification, its error states how many were sent. Send only the rest, or one short note. Never resend the whole.
 
 ## Answer questions about DSH yourself
