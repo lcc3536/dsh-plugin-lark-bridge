@@ -506,6 +506,57 @@ describe('sendNotification 任务关联', () => {
     const { result } = send('x', 'ou_1', undefined, { task_id: ' ' }, resolveTask);
     await expect(result).resolves.toMatchObject({ ok: false, error: { code: 'invalid-task-id' } });
   });
+
+  it('发送卡片时通过 onCardSent 记录本地索引，普通文本不触发，且索引异常不影响发送', async () => {
+    const recorded: Array<{ messageId: string; meta: Record<string, unknown> }> = [];
+    const { cli } = makeCli();
+    const cardResult = await sendNotification(
+      {
+        getCli: () => cli,
+        getOwner: () => 'ou_1',
+        resolveTask,
+        onCardSent: (messageId, meta) => {
+          recorded.push({ messageId, meta });
+        },
+      },
+      { text: '正文', task_id: 'task-1', mode: 'card', summary: '登录重构完成' },
+    );
+    expect(cardResult.ok).toBe(true);
+    expect(recorded).toEqual([
+      {
+        messageId: 'om_sent1',
+        meta: { summary: '登录重构完成', taskId: 'task-1', taskTitle: '修复登录' },
+      },
+    ]);
+
+    const textRecorded: string[] = [];
+    const { cli: cli2 } = makeCli();
+    await sendNotification(
+      {
+        getCli: () => cli2,
+        getOwner: () => 'ou_1',
+        resolveTask,
+        onCardSent: (messageId) => {
+          textRecorded.push(messageId);
+        },
+      },
+      { text: '短消息', mode: 'text', task_id: 'task-1' },
+    );
+    expect(textRecorded).toEqual([]);
+
+    const { cli: cli3 } = makeCli();
+    const resilient = await sendNotification(
+      {
+        getCli: () => cli3,
+        getOwner: () => 'ou_1',
+        onCardSent: async () => {
+          throw new Error('disk full');
+        },
+      },
+      { text: '正文', mode: 'card', summary: '卡片' },
+    );
+    expect(resilient).toMatchObject({ ok: true, messageId: 'om_sent1' });
+  });
 });
 
 /** 构造带桥接判定的工具。 */

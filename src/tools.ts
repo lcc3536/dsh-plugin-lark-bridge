@@ -61,6 +61,11 @@ export interface NotifyDeps {
   readonly getOwner: () => string | undefined;
   /** 按 task_id 解析未结束任务；缺省时带 task_id 的调用报错。 */
   readonly resolveTask?: (taskId: string) => Promise<ResolvedTask>;
+  /** 卡片发出后记录 message_id 到摘要与任务元信息的轻量本地索引。 */
+  readonly onCardSent?: (
+    messageId: string,
+    meta: { readonly summary: string; readonly taskId?: string; readonly taskTitle?: string },
+  ) => void | Promise<void>;
 }
 
 /** 工具依赖：发送依赖加桥接会话判定。 */
@@ -306,6 +311,7 @@ function fallbackSummaryOf(highlights: string | undefined, text: string): string
 interface Outgoing {
   readonly type: 'post' | 'interactive' | 'image' | 'file';
   readonly body?: string;
+  readonly cardSummary?: string;
   readonly attachment?: Attachment;
 }
 
@@ -334,7 +340,7 @@ function outgoingOf(
       ...(taskLabel === undefined ? {} : { taskLabel }),
       ...(taskArchived === true ? { taskArchived: true } : {}),
       ...(plain ? { plain: true } : {}),
-    }).map((card) => ({ type: 'interactive', body: JSON.stringify(card) }));
+    }).map((card) => ({ type: 'interactive', body: JSON.stringify(card), cardSummary: title }));
   if (mode === 'card') {
     const resolvedTitle = summary ?? fallbackSummaryOf(highlights, text);
     return cardOf(resolvedTitle, false);
@@ -482,7 +488,19 @@ export async function sendNotification(
       const data =
         typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
       const id = typeof data['message_id'] === 'string' ? data['message_id'] : undefined;
-      if (id !== undefined) messageIds.push(id);
+      if (id !== undefined) {
+        messageIds.push(id);
+        if (item.type === 'interactive' && item.cardSummary !== undefined) {
+          try {
+            await deps.onCardSent?.(id, {
+              summary: item.cardSummary,
+              ...(task === undefined ? {} : { taskId: task.id, taskTitle: task.title }),
+            });
+          } catch {
+            // 索引写入失败不影响通知发送主流程。
+          }
+        }
+      }
       if (item.attachment !== undefined) attachmentCount += 1;
     } catch (error) {
       const code = reply.value === undefined ? 'send-failed' : 'reply-failed';

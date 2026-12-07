@@ -7,8 +7,9 @@ import type {} from '@deepseek-ai/dsh-storage-domain';
 import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace';
 import { AuthManager, type AuthSnapshot } from './auth.ts';
 import { EventBridge } from './bridge.ts';
+import { CardIndexStore } from './card-index.ts';
 import { LarkCli, resolveNativeLarkCli } from './cli.ts';
-import { type PluginConfig, readConfig, statePath } from './config.ts';
+import { cardIndexPath, type PluginConfig, readConfig, statePath } from './config.ts';
 import { PLUGIN_LABEL } from './constants.ts';
 import { larkMessageIdsOf } from './message.ts';
 import { readActiveTasks, resolveTask } from './notify-tasks.ts';
@@ -45,6 +46,7 @@ export function apply(ctx: Context, config?: unknown): void {
   ctx.logger.info(`[${PLUGIN_LABEL}] apply`);
 
   const store = new StateStore(statePath());
+  const cardIndex = new CardIndexStore(cardIndexPath());
   const initialLogDir = logDirForWorkspace(current.workspaceRoot);
   const observability = new ObservabilityLogger({
     ...(initialLogDir === undefined ? {} : { logDir: initialLogDir }),
@@ -145,6 +147,7 @@ export function apply(ctx: Context, config?: unknown): void {
     logger: ctx.logger,
     reactions,
     onEvent: (event) => observability.recordBridgeEvent(event),
+    lookupCard: (messageId) => cardIndex.lookup(messageId),
   });
 
   reconcile = async (): Promise<void> => {
@@ -165,6 +168,7 @@ export function apply(ctx: Context, config?: unknown): void {
     getOwner: () => auth.current.ownerOpenId,
     resolveTask: (taskId) => resolveTask(taskId),
     isBridgeAgent,
+    onCardSent: (messageId, meta) => cardIndex.record(messageId, meta),
     onDelivered: (sessionId) => reactions.onReplied(sessionId),
   });
   const unregisterTool = ctx.tools.register(notifyTool, {

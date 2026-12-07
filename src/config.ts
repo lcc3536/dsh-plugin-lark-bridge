@@ -5,7 +5,7 @@ import type { ModelSelection } from '@deepseek-ai/dsh-agent';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import Schema from '@deepseek-ai/schemastery';
 
-import { PLUGIN_LABEL, STATE_DIR, STATE_FILE } from './constants.ts';
+import { CARD_INDEX_FILE, PLUGIN_LABEL, STATE_DIR, STATE_FILE } from './constants.ts';
 import type { Volatile } from './types.ts';
 import { isRecord } from './utils.ts';
 import { normalizeWorkspacePath } from './workspace-path.ts';
@@ -156,4 +156,9 @@ export function stateRoot(home?: string): string {
 /** 解析插件状态文件路径。 */
 export function statePath(home?: string): string {
   return join(stateRoot(home), STATE_FILE);
+}
+
+/** 解析卡片本地索引文件路径。 */
+export function cardIndexPath(home?: string): string {
+  return join(stateRoot(home), CARD_INDEX_FILE);
 }

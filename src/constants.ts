@@ -15,8 +15,14 @@ export const STATE_DIR = 'lark-bridge';
 /** 状态文件名。 */
 export const STATE_FILE = 'state.json';
 
+/** 已发送卡片索引文件名。 */
+export const CARD_INDEX_FILE = 'card-index.json';
+
 /** 去重窗口最多保留的消息条数。 */
 export const SEEN_LIMIT = 500;
+
+/** 卡片本地索引最多保留的消息条数。 */
+export const CARD_INDEX_LIMIT = 500;
 
 /** 单条飞书文本消息的最大字符数。 */
 export const MAX_MESSAGE_CHARS = 15_000;

@@ -7,7 +7,7 @@ import type { AuthSnapshot } from './auth.ts';
 import type { LarkCli } from './cli.ts';
 import { killChildTree } from './cli.ts';
 import { MESSAGE_WINDOW_MS, RESTART_MAX_MS, RESTART_MIN_MS } from './constants.ts';
-import { formatQuote, type QuotedMessage, readQuoted } from './quote.ts';
+import { formatQuote, type LookupCardMeta, type QuotedMessage, readQuoted } from './quote.ts';
 import type { MessageReactionTracker } from './reactions.ts';
 import type { SessionManager } from './sessions.ts';
 import type { StateStore } from './state.ts';
@@ -81,6 +81,8 @@ export interface BridgeDeps {
   readonly messageWindowMs?: number;
   readonly reactions?: MessageReactionTracker;
   readonly onEvent?: BridgeEventListener;
+  /** 按 message_id 查询本地卡片索引，作为 interactive 引用解析兜底。 */
+  readonly lookupCard?: LookupCardMeta;
 }
 
 /** 等待注入的一条飞书消息。 */
@@ -435,7 +437,7 @@ export class EventBridge {
   private async readQuote(event: FeishuEvent): Promise<QuotedMessage | undefined> {
     const replyTo = replyToId(event);
     if (replyTo === '') return undefined;
-    const quote = await readQuoted(this.deps.getCli(), replyTo);
+    const quote = await readQuoted(this.deps.getCli(), replyTo, undefined, this.deps.lookupCard);
     if (quote.unavailable) {
       this.deps.logger.warn(`lark-bridge: cannot read quoted message ${replyTo}`);
     }
