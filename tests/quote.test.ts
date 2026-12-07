@@ -101,7 +101,25 @@ describe('toQuotedMessage', () => {
     expect(value).toMatchObject({ kind: 'forwarded', text: '' });
   });
 
-  it('interactive 卡片解析 lark-cli 预渲染的 <card> 标题、任务副标题与正文', () => {
+  it('interactive 命中本地索引时直接确定性返回任务名与摘要，不再解析卡片正文', () => {
+    const value = toQuotedMessage(
+      'om_card_hit',
+      raw({
+        msg_type: 'interactive',
+        sender: { sender_type: 'app' },
+        content: '<card title="飞书返回的标题" subtitle="飞书副标题">\n- 冗长的卡片正文\n</card>',
+      }),
+      { taskId: 'task-1', taskTitle: '修复登录', summary: '登录重构完成' },
+    );
+    expect(value).toMatchObject({
+      from: 'bot',
+      kind: 'text',
+      text: '修复登录 (task-1)\n登录重构完成',
+      unavailable: false,
+    });
+  });
+
+  it('interactive 未命中本地索引时解析 lark-cli 预渲染的 <card> 标题、任务副标题与正文', () => {
     const value = toQuotedMessage(
       'om_card1',
       raw({
@@ -133,67 +151,18 @@ describe('toQuotedMessage', () => {
     });
   });
 
-  it('interactive 卡片解析 Card 2.0 JSON（header + column_set + collapsible_panel）', () => {
-    const cardJson = JSON.stringify({
-      schema: '2.0',
-      config: { summary: { content: '[已完成] 发布成功 · 发布任务 (task-3)' } },
-      header: {
-        title: { tag: 'plain_text', content: '发布成功' },
-        subtitle: { tag: 'plain_text', content: '发布任务 (task-3)' },
-      },
-      body: {
-        elements: [
-          {
-            tag: 'column_set',
-            columns: [{ elements: [{ tag: 'markdown', content: '- 构建产物已上传' }] }],
-          },
-          {
-            tag: 'collapsible_panel',
-            header: { title: { content: '详情' } },
-            elements: [{ tag: 'markdown', content: '耗时 12s' }],
-          },
-        ],
-      },
-    });
-    const value = toQuotedMessage('om_card3', raw({ msg_type: 'interactive', content: cardJson }));
-    expect(value).toMatchObject({
-      kind: 'text',
-      text: '发布任务 (task-3)\n发布成功\n- 构建产物已上传\n耗时 12s',
-    });
-  });
-
-  it('interactive OpenAPI 精简 JSON 缺少副标题时由本地卡片索引补齐任务名', () => {
-    const simplified = JSON.stringify({
-      title: '构建完成',
-      elements: [[{ tag: 'text', text: '全量单测通过' }]],
-    });
+  it('interactive 未命中本地索引且返回有效纯文本时直出', () => {
     const value = toQuotedMessage(
-      'om_card4',
-      raw({ msg_type: 'interactive', content: simplified }),
-      { taskId: 'task-4', taskTitle: '重构构建', summary: '构建完成' },
+      'om_card3',
+      raw({ msg_type: 'interactive', content: '审批通过：差旅报销单' }),
     );
     expect(value).toMatchObject({
       kind: 'text',
-      text: '重构构建 (task-4)\n构建完成\n全量单测通过',
+      text: '审批通过：差旅报销单',
     });
   });
 
-  it('interactive 仅有 config.summary 且已含任务名时不重复拼接任务名', () => {
-    const onlySummary = JSON.stringify({
-      config: { summary: { content: '[已完成] 构建完成 · 重构构建 (task-4)' } },
-    });
-    const value = toQuotedMessage(
-      'om_card5',
-      raw({ msg_type: 'interactive', content: onlySummary }),
-      { taskId: 'task-4', taskTitle: '重构构建', summary: '构建完成' },
-    );
-    expect(value).toMatchObject({
-      kind: 'text',
-      text: '[已完成] 构建完成 · 重构构建 (task-4)',
-    });
-  });
-
-  it('interactive 内容被脱敏或为空时优先使用本地索引兜底，无索引时降级为占位文案', () => {
+  it('interactive 内容被脱敏或为空时：有本地索引直接返回，无索引降级为占位文案', () => {
     for (const content of ['', '{}', '请升级至最新版本客户端，以查看内容', '[Interactive Card]']) {
       const withMeta = toQuotedMessage('om_card6', raw({ msg_type: 'interactive', content }), {
         taskId: 'task-6',

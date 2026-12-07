@@ -12,7 +12,7 @@ export type QuoteFrom = 'user' | 'bot';
 /** 引用正文的呈现分支。 */
 export type QuoteKind = 'text' | 'forwarded' | 'other';
 
-/** 本地卡片索引的最小元信息视图（用于 interactive 引用解析兜底）。 */
+/** 本地卡片索引的最小元信息视图（优先用于 interactive 引用解析）。 */
 export interface QuotedCardMeta {
   readonly summary?: string;
   readonly taskId?: string;
@@ -70,7 +70,7 @@ function quoteTime(value: unknown): string {
 
 /** 飞书对不支持或脱敏卡片返回的无意义占位文案。 */
 const INTERACTIVE_PLACEHOLDER =
-  /^(?:\[interactive(?:\s+card|\s*消息)?\]|\[卡片\]|请升级至最新版本客户端[，,]?以查看内容[。.]?)$/i;
+  /^(?:\{\}|\[interactive(?:\s+card|\s*消息)?\]|\[卡片\]|请升级至最新版本客户端[，,]?以查看内容[。.]?)$/i;
 
 /** 返回去除首尾空白后的非空文本；若是无意义占位文案则返回 undefined。 */
 function meaningfulText(value: unknown): string | undefined {
@@ -78,15 +78,6 @@ function meaningfulText(value: unknown): string | undefined {
   const text = value.trim();
   if (text === '' || INTERACTIVE_PLACEHOLDER.test(text)) return undefined;
   return text;
-}
-
-/** 从字符串或 `{ content | text }` 对象中提取有效文本。 */
-function cardTextField(value: unknown): string | undefined {
-  if (typeof value === 'string') return meaningfulText(value);
-  if (isRecord(value)) {
-    return meaningfulText(value['content']) ?? meaningfulText(value['text']);
-  }
-  return undefined;
 }
 
 /** 还原 `<card ...>` 属性值中的常见 XML 实体。 */
@@ -98,82 +89,6 @@ function decodeXmlEntities(text: string): string {
     .replaceAll('&lt;', '<')
     .replaceAll('&gt;', '>')
     .replaceAll('&amp;', '&');
-}
-
-/** 从 Card 2.0 / 1.0 / OpenAPI 精简版的 `elements` 递归提取可读文本片段。 */
-function extractCardElementsText(
-  elements: unknown,
-  limit = QUOTE_MAX_CHARS + 64,
-): string | undefined {
-  const lines: string[] = [];
-  let length = 0;
-
-  const pushLine = (raw: unknown): void => {
-    if (length >= limit) return;
-    const text = meaningfulText(raw);
-    if (text === undefined) return;
-    lines.push(text);
-    length += text.length + 1;
-  };
-
-  const visit = (node: unknown): void => {
-    if (length >= limit || node === null || node === undefined) return;
-    if (Array.isArray(node)) {
-      // OpenAPI 精简交互卡片的 elements 常为二维数组：[ [ { tag: 'text', text: '...' }, ... ] ]。
-      if (
-        node.length > 0 &&
-        node.every((item) => isRecord(item) && typeof item['text'] === 'string')
-      ) {
-        const inline = node
-          .map((item) => String((item as Record<string, unknown>)['text'] ?? ''))
-          .join('')
-          .trim();
-        pushLine(inline);
-        return;
-      }
-      for (const item of node) visit(item);
-      return;
-    }
-    if (!isRecord(node)) return;
-    const tag = node['tag'];
-    if (tag === 'markdown' || tag === 'plain_text' || tag === 'lark_md') {
-      pushLine(node['content']);
-      return;
-    }
-    if (tag === 'text' || tag === 'a' || tag === 'at') {
-      pushLine(node['text'] ?? node['content']);
-      return;
-    }
-    if (tag === 'div') {
-      pushLine(cardTextField(node['text']));
-      if (Array.isArray(node['fields'])) {
-        for (const field of node['fields']) {
-          if (isRecord(field)) pushLine(cardTextField(field['text']));
-        }
-      }
-      return;
-    }
-    if (tag === 'column_set' && Array.isArray(node['columns'])) {
-      for (const col of node['columns']) {
-        if (isRecord(col)) visit(col['elements']);
-      }
-      return;
-    }
-    if (tag === 'collapsible_panel') {
-      const before = lines.length;
-      visit(node['elements']);
-      if (lines.length === before && isRecord(node['header'])) {
-        pushLine(cardTextField(node['header']['title']));
-      }
-      return;
-    }
-    if (Array.isArray(node['elements'])) {
-      visit(node['elements']);
-    }
-  };
-
-  visit(elements);
-  return lines.length === 0 ? undefined : lines.join('\n');
 }
 
 /** 解析 `lark-cli` 预渲染的 `<card title="..." subtitle="...">...</card>` 文本。 */
@@ -226,46 +141,6 @@ function parseCardMarkup(
   };
 }
 
-/** 解析 `interactive` 消息内容（支持 `<card>` 预渲染、Card 2.0/1.0 JSON、OpenAPI 精简 JSON 与纯文本）。 */
-function parseInteractiveContent(content: string): {
-  title?: string;
-  subtitle?: string;
-  body?: string;
-} {
-  const trimmed = content.trim();
-  if (trimmed === '') return {};
-
-  const markup = parseCardMarkup(trimmed);
-  if (markup !== undefined) return markup;
-
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (isRecord(parsed)) {
-        const header = isRecord(parsed['header']) ? parsed['header'] : undefined;
-        const config = isRecord(parsed['config']) ? parsed['config'] : undefined;
-        const bodyObj = isRecord(parsed['body']) ? parsed['body'] : undefined;
-        const title =
-          cardTextField(header?.['title']) ??
-          meaningfulText(parsed['title']) ??
-          cardTextField(config?.['summary']);
-        const subtitle = cardTextField(header?.['subtitle']);
-        const body = extractCardElementsText(bodyObj?.['elements'] ?? parsed['elements']);
-        return {
-          ...(title === undefined ? {} : { title }),
-          ...(subtitle === undefined ? {} : { subtitle }),
-          ...(body === undefined ? {} : { body }),
-        };
-      }
-    } catch {
-      // 非合法 JSON，继续按纯文本兜底。
-    }
-  }
-
-  const plain = meaningfulText(trimmed);
-  return plain === undefined ? {} : { body: plain };
-}
-
 /** 按本地索引组合任务显示名：`任务名 (task_id)`。 */
 function formatTaskLabel(taskTitle?: string, taskId?: string): string | undefined {
   const title = meaningfulText(taskTitle);
@@ -274,34 +149,58 @@ function formatTaskLabel(taskTitle?: string, taskId?: string): string | undefine
   return title ?? id;
 }
 
-/** 构造 `interactive` 卡片引用摘要；优先直解析卡片内容，缺失字段由本地索引补齐。 */
+/** 把本地卡片索引条目格式化为确定性摘要：`任务名 (task_id)` + `summary`。 */
+function formatCardMeta(meta?: QuotedCardMeta): string | undefined {
+  if (meta === undefined) return undefined;
+  const taskLabel = formatTaskLabel(meta.taskTitle, meta.taskId);
+  const summary = meaningfulText(meta.summary);
+  const parts: string[] = [];
+  if (taskLabel !== undefined && (summary === undefined || !summary.includes(taskLabel))) {
+    parts.push(taskLabel);
+  }
+  if (summary !== undefined) parts.push(summary);
+  return parts.length === 0 ? undefined : parts.join('\n');
+}
+
+/** 构造 `interactive` 卡片引用摘要：优先命中本地索引，未命中时仅解析 `lark-cli` 的 `<card>` 或纯文本。 */
 function resolveInteractiveQuoteText(
   content: string,
   cardMeta?: QuotedCardMeta,
 ): string | undefined {
-  const parsed = parseInteractiveContent(content);
-  const taskLabel = parsed.subtitle ?? formatTaskLabel(cardMeta?.taskTitle, cardMeta?.taskId);
-  const title = parsed.title ?? meaningfulText(cardMeta?.summary);
-  const body = parsed.body;
+  const fromIndex = formatCardMeta(cardMeta);
+  if (fromIndex !== undefined) return fromIndex;
 
-  const parts: string[] = [];
-  if (taskLabel !== undefined && (title === undefined || !title.includes(taskLabel))) {
-    parts.push(taskLabel);
+  const trimmed = content.trim();
+  if (trimmed === '') return undefined;
+
+  const markup = parseCardMarkup(trimmed);
+  if (markup !== undefined) {
+    const parts: string[] = [];
+    if (
+      markup.subtitle !== undefined &&
+      (markup.title === undefined || !markup.title.includes(markup.subtitle))
+    ) {
+      parts.push(markup.subtitle);
+    }
+    if (markup.title !== undefined) parts.push(markup.title);
+    if (
+      markup.body !== undefined &&
+      markup.body !== markup.title &&
+      markup.body !== markup.subtitle
+    ) {
+      parts.push(markup.body);
+    }
+    return parts.length === 0 ? undefined : parts.join('\n');
   }
-  if (title !== undefined) {
-    parts.push(title);
-  }
-  if (body !== undefined && body !== title && body !== taskLabel) {
-    parts.push(body);
-  }
-  return parts.length === 0 ? undefined : parts.join('\n');
+
+  return meaningfulText(trimmed);
 }
 
 /**
  * 把一条 mget 消息转成引用模型。
  * @param messageId - 被引消息标识。
  * @param raw - mget 返回的单条消息。
- * @param cardMeta - 可选的本地卡片索引元信息，作为 interactive 卡片解析兜底。
+ * @param cardMeta - 可选的本地卡片索引元信息，interactive 消息优先使用。
  */
 export function toQuotedMessage(
   messageId: string,
