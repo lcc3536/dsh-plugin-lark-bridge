@@ -11,7 +11,7 @@ import { CardIndexStore } from './card-index.ts';
 import { LarkCli, resolveNativeLarkCli } from './cli.ts';
 import { cardIndexPath, type PluginConfig, readConfig, statePath } from './config.ts';
 import { PLUGIN_LABEL } from './constants.ts';
-import { larkMessageIdsOf } from './message.ts';
+import { larkLastCreatedAtOf, larkMessageIdsOf } from './message.ts';
 import { readActiveTasks, resolveTask } from './notify-tasks.ts';
 import { LOG_RETENTION_DAYS, logDirForWorkspace, ObservabilityLogger } from './observability.ts';
 import { createHybridReactionClient } from './openapi-reactions.ts';
@@ -186,6 +186,10 @@ export function apply(ctx: Context, config?: unknown): void {
       for (const messageId of larkMessageIdsOf(message)) {
         reactions.onProcessing(messageId, sessionId);
       }
+      const lastCreatedAt = larkLastCreatedAtOf(message);
+      if (lastCreatedAt !== undefined) {
+        sessions.recordTurnMessageAt(sessionId, lastCreatedAt);
+      }
     }
     return decision;
   });
@@ -221,6 +225,7 @@ export function apply(ctx: Context, config?: unknown): void {
     const kind = typeof reason?.kind === 'string' ? reason.kind : '';
     const outcome: TurnEndOutcome =
       kind === 'completed' ? 'completed' : kind === 'error' ? 'error' : 'aborted';
+    sessions.clearTurnAnchor(sessionId);
     reactions.onTurnEnd(sessionId, outcome);
   });
 

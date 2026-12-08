@@ -13,9 +13,9 @@ import type {} from '@deepseek-ai/dsh-session-title';
 import type { Workspace, WorkspaceRegistry } from '@deepseek-ai/dsh-workspace';
 
 import { modelSelectionOf, type PluginConfig, presetOf } from './config.ts';
-import { SESSION_TITLE } from './constants.ts';
+import { MESSAGE_MERGE_WINDOW_MS, SESSION_TITLE } from './constants.ts';
 import { BridgeError } from './errors.ts';
-import { isLarkMessage, larkSource } from './message.ts';
+import { isLarkMessage, larkLastCreatedAtOf, larkMessageIdsOf, larkSource } from './message.ts';
 import type { StateStore } from './state.ts';
 import { type SteeringAgent, settleSteering } from './steering.ts';
 import { describeError } from './utils.ts';
@@ -73,12 +73,20 @@ export interface SessionLogger {
   warn(message: string): void;
 }
 
+/** 一次注入附带的飞书消息时间范围。 */
+export interface InjectionTiming {
+  readonly firstCreatedAt: number;
+  readonly lastCreatedAt: number;
+}
+
 /** SessionManager 的依赖。 */
 export interface SessionDeps {
   readonly ctx: Context;
   readonly store: StateStore;
   readonly getConfig: () => Readonly<PluginConfig>;
   readonly logger: SessionLogger;
+  /** 按飞书 createdAt 相邻间隔合并同一 turn 的窗口毫秒数；默认 `MESSAGE_MERGE_WINDOW_MS`（3000ms）。 */
+  readonly turnMergeWindowMs?: number;
 }
 
 /** 把路径解析为绝对路径。 */
@@ -117,11 +125,27 @@ function appendTitle(session: { append: (...args: never[]) => unknown }, title: 
 /** 桥接会话的创建、恢复与注入。 */
 export class SessionManager {
   private readonly deps: SessionDeps;
+  private readonly turnMergeWindowMs: number;
   private readonly ensuring = new Map<string, Promise<EnsureResult>>();
+  private readonly activeTurnLastAt = new Map<string, number>();
   private failure: string | undefined;
 
   constructor(deps: SessionDeps) {
     this.deps = deps;
+    this.turnMergeWindowMs = deps.turnMergeWindowMs ?? MESSAGE_MERGE_WINDOW_MS;
+  }
+
+  /** 在 agent/pre-step 消费飞书消息时更新当前运行 turn 的最新消息时间戳。 */
+  recordTurnMessageAt(sessionId: string, createdAt: number): void {
+    const prev = this.activeTurnLastAt.get(sessionId);
+    if (prev === undefined || createdAt > prev) {
+      this.activeTurnLastAt.set(sessionId, createdAt);
+    }
+  }
+
+  /** 在 turn 结束时清除该会话的轮次时间锚点。 */
+  clearTurnAnchor(sessionId: string): void {
+    this.activeTurnLastAt.delete(sessionId);
   }
 
   private get ctx(): Context {
@@ -362,12 +386,88 @@ export class SessionManager {
     return { ...created, created: true, cwd };
   }
 
-  /** 选择投递边界：空闲时开新 turn，运行中并入当前 turn。 */
-  private deliver(agent: Agent, message: UserMessage): 'followup' | 'steer' | 'prepend' {
+  /** 把新批次叠加合并到 nextTurn 队尾的飞书消息中。 */
+  private tryMergeNextTurnTail(
+    agent: Agent,
+    tail: UserMessage,
+    block: string,
+    messageIds: string | readonly string[] | undefined,
+    lastCreatedAt: number,
+  ): boolean {
+    if (typeof agent.inbox.replace !== 'function') return false;
+    const existingText = tail.content
+      .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+      .map((part) => part.text)
+      .join('\n');
+    const mergedText = existingText === '' ? block : `${existingText}\n${block}`;
+    const incomingIds =
+      messageIds === undefined
+        ? []
+        : typeof messageIds === 'string'
+          ? [messageIds]
+          : [...messageIds];
+    const mergedIds = [...larkMessageIdsOf(tail), ...incomingIds];
+    const merged: UserMessage = {
+      ...tail,
+      content: [{ type: 'text', text: mergedText }],
+      source: larkSource(mergedIds, lastCreatedAt),
+    };
+    try {
+      return agent.inbox.replace(tail.id, merged);
+    } catch (error) {
+      this.deps.logger.warn(
+        `lark-bridge: cannot merge into nextTurn tail: ${describeError(error)}`,
+      );
+      return false;
+    }
+  }
+
+  /** 选择投递边界：空闲开新 turn；运行中按飞书 createdAt 3s 叠加判定延续当前 turn 或进入 nextTurn。 */
+  private deliver(
+    agent: Agent,
+    message: UserMessage,
+    sessionId: string,
+    block: string,
+    messageIds: string | readonly string[] | undefined,
+    timing: InjectionTiming | undefined,
+  ): 'followup' | 'steer' | 'prepend' | 'merged-next-turn' {
     if (agent.status !== 'running') {
       agent.followup(message);
+      if (timing !== undefined) this.activeTurnLastAt.set(sessionId, timing.lastCreatedAt);
       return 'followup';
     }
+
+    if (timing !== undefined) {
+      const nextTurn = agent.inbox.nextTurn ?? [];
+      if (nextTurn.length > 0) {
+        const tail = nextTurn[nextTurn.length - 1];
+        const tailAt = tail !== undefined ? larkLastCreatedAtOf(tail) : undefined;
+        if (
+          tail !== undefined &&
+          tailAt !== undefined &&
+          timing.firstCreatedAt - tailAt <= this.turnMergeWindowMs &&
+          this.tryMergeNextTurnTail(
+            agent,
+            tail,
+            block,
+            messageIds,
+            Math.max(tailAt, timing.lastCreatedAt),
+          )
+        ) {
+          return 'merged-next-turn';
+        }
+        agent.followup(message);
+        return 'followup';
+      }
+
+      const anchor = this.activeTurnLastAt.get(sessionId);
+      if (anchor === undefined || timing.firstCreatedAt - anchor > this.turnMergeWindowMs) {
+        agent.followup(message);
+        return 'followup';
+      }
+      this.activeTurnLastAt.set(sessionId, Math.max(anchor, timing.lastCreatedAt));
+    }
+
     const pending = agent.inbox.nextStep;
     if (pending.length > 0 && !pending.some(isLarkMessage)) {
       try {
@@ -395,9 +495,14 @@ export class SessionManager {
    * 把一段飞书消息块注入桥接会话。
    * @param block - 已格式化的 `<lark-message>` 块。
    * @param messageIds - 本批包含的飞书 message_id（单条或数组）。
+   * @param timing - 本批消息的飞书 createdAt 首尾时间范围。
    * @returns 注入目标与会话是否新建。
    */
-  async inject(block: string, messageIds?: string | readonly string[]): Promise<InjectionResult> {
+  async inject(
+    block: string,
+    messageIds?: string | readonly string[],
+    timing?: InjectionTiming,
+  ): Promise<InjectionResult> {
     try {
       const config = this.deps.getConfig();
       if (config.workspaceRoot === '') {
@@ -413,9 +518,10 @@ export class SessionManager {
       }
       const message = createUserMessage({
         content: [{ type: 'text', text: block }],
-        source: larkSource(messageIds),
+        source: larkSource(messageIds, timing?.lastCreatedAt),
       });
-      if (this.deliver(agent, message) !== 'followup') {
+      const route = this.deliver(agent, message, sessionId, block, messageIds, timing);
+      if (route === 'steer' || route === 'prepend') {
         await settleSteering(agent as SteeringAgent, message, {
           warn: (text) => this.deps.logger.warn(`lark-bridge: ${text}`),
         });

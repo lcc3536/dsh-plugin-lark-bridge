@@ -39,8 +39,14 @@ export const QUOTE_MAX_CHARS = 500;
 /** 读取被引消息单次调用的超时毫秒数。 */
 export const QUOTE_TIMEOUT_MS = 8_000;
 
-/** 注入前的静默窗口毫秒数；窗口内到达的消息合成一次注入。 */
-export const MESSAGE_WINDOW_MS = 1_000;
+/** 飞书消息按 createdAt 相邻间隔合并/延续同一 turn 的业务窗口毫秒数。 */
+export const MESSAGE_MERGE_WINDOW_MS = 3_000;
+
+/** 本机定时器的飞书网络推送宽限毫秒数。 */
+export const MESSAGE_WINDOW_GRACE_MS = 500;
+
+/** 注入前的本机等待毫秒数（3s 合并窗口 + 0.5s 网络宽限）。 */
+export const MESSAGE_WINDOW_MS = MESSAGE_MERGE_WINDOW_MS + MESSAGE_WINDOW_GRACE_MS;
 
 /** 监听重启的初始与最大退避。 */
 export const RESTART_MIN_MS = 2_000;

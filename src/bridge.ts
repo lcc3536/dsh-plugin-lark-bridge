@@ -6,7 +6,12 @@ import { createInterface } from 'node:readline';
 import type { AuthSnapshot } from './auth.ts';
 import type { LarkCli } from './cli.ts';
 import { killChildTree } from './cli.ts';
-import { MESSAGE_WINDOW_MS, RESTART_MAX_MS, RESTART_MIN_MS } from './constants.ts';
+import {
+  MESSAGE_MERGE_WINDOW_MS,
+  MESSAGE_WINDOW_MS,
+  RESTART_MAX_MS,
+  RESTART_MIN_MS,
+} from './constants.ts';
 import { formatQuote, type LookupCardMeta, type QuotedMessage, readQuoted } from './quote.ts';
 import type { MessageReactionTracker } from './reactions.ts';
 import type { SessionManager } from './sessions.ts';
@@ -77,8 +82,10 @@ export interface BridgeDeps {
   readonly store: StateStore;
   readonly sessions: SessionManager;
   readonly logger: BridgeLogger;
-  /** 静默窗口毫秒数；省略时用 `MESSAGE_WINDOW_MS`。 */
+  /** 静默窗口毫秒数；省略时用 `MESSAGE_WINDOW_MS`（3500ms）。 */
   readonly messageWindowMs?: number;
+  /** 按飞书 createdAt 相邻间隔切簇的业务窗口毫秒数；省略时用 `MESSAGE_MERGE_WINDOW_MS`（3000ms）。 */
+  readonly mergeWindowMs?: number;
   readonly reactions?: MessageReactionTracker;
   readonly onEvent?: BridgeEventListener;
   /** 按 message_id 查询本地卡片索引，作为 interactive 引用解析兜底。 */
@@ -148,6 +155,7 @@ export function acceptEvent(event: FeishuEvent, ownerOpenId: string): boolean {
 export class EventBridge {
   private readonly deps: BridgeDeps;
   private readonly windowMs: number;
+  private readonly mergeWindowMs: number;
   private child: ReturnType<LarkCli['spawn']> | undefined;
   private restartTimer: NodeJS.Timeout | undefined;
   private backoff = RESTART_MIN_MS;
@@ -164,6 +172,7 @@ export class EventBridge {
   constructor(deps: BridgeDeps) {
     this.deps = deps;
     this.windowMs = deps.messageWindowMs ?? MESSAGE_WINDOW_MS;
+    this.mergeWindowMs = deps.mergeWindowMs ?? MESSAGE_MERGE_WINDOW_MS;
   }
 
   /** 是否正在监听。 */
@@ -383,13 +392,23 @@ export class EventBridge {
     return this.delivery;
   }
 
-  /** 取走当前队列全部消息，按创建时间升序拼成一次注入。失败的批次记录后丢弃。 */
+  /** 按 createdAt 升序取出相邻间隔在 `mergeWindowMs` 内的连续一簇并注入；剩余消息留在队列下一轮处理。 */
   private async drain(): Promise<void> {
     if (this.draining || this.queue.length === 0) return;
     this.draining = true;
+    let hasRemainder = false;
     try {
-      const batch = this.queue.splice(0);
-      batch.sort((a, b) => a.createdAt - b.createdAt);
+      this.queue.sort((a, b) => a.createdAt - b.createdAt);
+      let splitAt = 1;
+      while (splitAt < this.queue.length) {
+        const prev = this.queue[splitAt - 1];
+        const curr = this.queue[splitAt];
+        if (prev === undefined || curr === undefined) break;
+        if (curr.createdAt - prev.createdAt > this.mergeWindowMs) break;
+        splitAt += 1;
+      }
+      const batch = this.queue.splice(0, splitAt);
+      hasRemainder = this.queue.length > 0;
       const batchIds = new Set(batch.map((item) => item.id));
       const text = batch
         .map((item) =>
@@ -399,10 +418,15 @@ export class EventBridge {
         )
         .join('\n');
       const ids = describeQueue(batch);
+      const firstCreatedAt = batch[0]?.createdAt;
+      const lastCreatedAt = batch[batch.length - 1]?.createdAt;
       try {
         const result = await this.deps.sessions.inject(
           text,
           batch.map((item) => item.id),
+          firstCreatedAt !== undefined && lastCreatedAt !== undefined
+            ? { firstCreatedAt, lastCreatedAt }
+            : undefined,
         );
         for (const item of batch) {
           this.deps.reactions?.onQueued(item.id, result.sessionId);
@@ -430,6 +454,9 @@ export class EventBridge {
       }
     } finally {
       this.draining = false;
+    }
+    if (hasRemainder && !this.stopped) {
+      await this.drain();
     }
   }
 

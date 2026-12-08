@@ -101,6 +101,15 @@ async function setup(
         nextStep.splice(index, 1);
         return true;
       },
+      get nextTurn() {
+        return status === 'running' ? followups : [];
+      },
+      replace: (id: string, nextMsg: { id?: string; content: unknown; source: unknown }) => {
+        const index = followups.findIndex((item) => (item as { id?: string }).id === id);
+        if (index < 0) return false;
+        followups[index] = nextMsg;
+        return true;
+      },
     },
     followup: (message: { content: unknown; source: unknown }) => followups.push(message),
     steer: (message: { id: string; content: unknown; source: { kind: string } }) => {
@@ -684,6 +693,49 @@ describe('新建会话的预设配置', () => {
     expect(followups[1]?.source).toEqual({
       kind: 'lark-bridge',
       messageIds: ['om_1', 'om_2'],
+    });
+  });
+
+  it('运行中按 3s 相邻间隔叠加延续同一 turn，超过 3s 开启新 turn 并在 nextTurn 队尾叠加聚簇', async () => {
+    const { sessions, followups, steered, setStatus } = await setup();
+    // M1(00:00) 空闲开启 turn 1
+    await sessions.inject('M1', ['om_1'], { firstCreatedAt: 100_000, lastCreatedAt: 100_000 });
+    expect(followups).toHaveLength(1);
+    expect(steered).toHaveLength(0);
+
+    // 进入 running，清空已消费的 turn 1 followup 队列
+    followups.length = 0;
+    setStatus('running');
+
+    // M2(00:02.5) 距 M1 2.5s <= 3s -> steer 并入 turn 1，锚点叠加至 102_500
+    await sessions.inject('M2', ['om_2'], { firstCreatedAt: 102_500, lastCreatedAt: 102_500 });
+    expect(steered).toHaveLength(1);
+
+    // M3(00:05.0) 距 M2 2.5s <= 3s（距 M1 已 5s，但因叠加仍属 turn 1）-> 继续 steer 并入 turn 1
+    await sessions.inject('M3', ['om_3'], { firstCreatedAt: 105_000, lastCreatedAt: 105_000 });
+    expect(steered).toHaveLength(2);
+    expect(followups).toHaveLength(0);
+
+    // M4(00:09.0) 距 M3 4.0s > 3s -> 切入 nextTurn 准备开启 turn 2
+    await sessions.inject('M4', ['om_4'], { firstCreatedAt: 109_000, lastCreatedAt: 109_000 });
+    expect(followups).toHaveLength(1);
+
+    // M5(00:11.0) 距 nextTurn 队尾 M4 2.0s <= 3s -> 叠加合并进同一条 nextTurn 消息
+    await sessions.inject('M5', ['om_5'], { firstCreatedAt: 111_000, lastCreatedAt: 111_000 });
+    expect(followups).toHaveLength(1);
+    expect(followups[0]?.source).toEqual({
+      kind: 'lark-bridge',
+      messageIds: ['om_4', 'om_5'],
+      lastCreatedAt: 111_000,
+    });
+
+    // M6(00:16.0) 距 M5 5.0s > 3s -> 追加为再下一个独立 turn 3
+    await sessions.inject('M6', ['om_6'], { firstCreatedAt: 116_000, lastCreatedAt: 116_000 });
+    expect(followups).toHaveLength(2);
+    expect(followups[1]?.source).toMatchObject({
+      kind: 'lark-bridge',
+      messageId: 'om_6',
+      lastCreatedAt: 116_000,
     });
   });
 });

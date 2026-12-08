@@ -64,7 +64,8 @@ async function sleep(ms: number): Promise<void> {
 
 /** 反复让出事件循环，直到条件成立；用于等待真实文件写入完成。 */
 async function until(check: () => boolean | Promise<boolean>): Promise<void> {
-  for (let index = 0; index < 1_000; index += 1) {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
     if (await check()) return;
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
@@ -507,13 +508,19 @@ describe('EventBridge.handleEvent', () => {
         ],
       }),
     });
+    const base = Date.now() + 1_000;
     const forward = instance.handleEvent(
-      event({ message_id: 'om_forward', message_type: 'merge_forward', content: '占位' }),
+      event({
+        message_id: 'om_forward',
+        message_type: 'merge_forward',
+        timestamp: String(base),
+        content: '占位',
+      }),
     );
     const comment = instance.handleEvent(
       event({
         message_id: 'om_comment',
-        timestamp: String(Date.now() + 1_000),
+        timestamp: String(base + 1_000),
         content: '先读评论',
         reply_to: 'om_forward',
       }),
@@ -541,5 +548,36 @@ describe('EventBridge.handleEvent', () => {
     expect(logger.warn).toHaveBeenCalledWith(
       expect.stringContaining('cannot read quoted message om_missing'),
     );
+  });
+
+  it('按 createdAt 相邻 3s 叠加切簇并透传时间范围给 SessionManager', async () => {
+    const { instance, inject } = await bridge();
+    const base = Date.now() + 60_000;
+    const m1 = instance.handleEvent(
+      event({ message_id: 'om_1', content: 'A', timestamp: String(base) }),
+    );
+    const m2 = instance.handleEvent(
+      event({ message_id: 'om_2', content: 'B', timestamp: String(base + 2_000) }),
+    );
+    const m3 = instance.handleEvent(
+      event({ message_id: 'om_3', content: 'C', timestamp: String(base + 4_500) }),
+    );
+    const m4 = instance.handleEvent(
+      event({ message_id: 'om_4', content: 'D', timestamp: String(base + 10_000) }),
+    );
+    await Promise.all([m1, m2, m3, m4]);
+
+    // m1(0s), m2(2s), m3(4.5s) 相邻间隔均 <= 3s -> 第一簇；m4(10s) 距 m3 5.5s > 3s -> 第二簇
+    expect(inject).toHaveBeenCalledTimes(2);
+    expect(inject.mock.calls[0]?.[1]).toEqual(['om_1', 'om_2', 'om_3']);
+    expect(inject.mock.calls[0]?.[2]).toEqual({
+      firstCreatedAt: base,
+      lastCreatedAt: base + 4_500,
+    });
+    expect(inject.mock.calls[1]?.[1]).toEqual(['om_4']);
+    expect(inject.mock.calls[1]?.[2]).toEqual({
+      firstCreatedAt: base + 10_000,
+      lastCreatedAt: base + 10_000,
+    });
   });
 });

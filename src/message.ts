@@ -12,6 +12,7 @@ declare module '@deepseek-ai/dsh-llm' {
       reminder?: true;
       messageId?: string;
       messageIds?: readonly string[];
+      lastCreatedAt?: number;
     };
   }
 }
@@ -53,19 +54,39 @@ export function extractMessageIdFromBlock(text: string): string | undefined {
   return extractMessageIdsFromBlock(text)[0];
 }
 
-/** 构造携带可选飞书 messageId / messageIds 的来源标记。 */
-export function larkSource(messageIds?: string | readonly string[]): {
+/** 构造携带可选飞书 messageId / messageIds 与最后消息创建时间的来源标记。 */
+export function larkSource(
+  messageIds?: string | readonly string[],
+  lastCreatedAt?: number,
+): {
   kind: 'lark-bridge';
   messageId?: string;
   messageIds?: readonly string[];
+  lastCreatedAt?: number;
 } {
   const ids = normalizeMessageIds(messageIds);
-  if (ids.length === 0) return { kind: 'lark-bridge' };
+  const timePart =
+    typeof lastCreatedAt === 'number' && Number.isFinite(lastCreatedAt) ? { lastCreatedAt } : {};
+  if (ids.length === 0) return { kind: 'lark-bridge', ...timePart };
   const first = ids[0];
   if (ids.length === 1 && first !== undefined) {
-    return { kind: 'lark-bridge', messageId: first, messageIds: ids };
+    return { kind: 'lark-bridge', messageId: first, messageIds: ids, ...timePart };
   }
-  return { kind: 'lark-bridge', messageIds: ids };
+  return { kind: 'lark-bridge', messageIds: ids, ...timePart };
+}
+
+/** 从一条用户消息提取其最后一条飞书消息的 createdAt 毫秒时间戳。 */
+export function larkLastCreatedAtOf(message: Message): number | undefined {
+  if (!isLarkMessage(message) || isReminderMessage(message)) return undefined;
+  const source = message.source;
+  if (
+    source.kind === 'lark-bridge' &&
+    typeof source.lastCreatedAt === 'number' &&
+    Number.isFinite(source.lastCreatedAt)
+  ) {
+    return source.lastCreatedAt;
+  }
+  return undefined;
 }
 
 /** 从一条用户消息提取全部飞书 message_id；优先读 source.messageIds / source.messageId，回退解析 `<lark-message>` 块。 */
