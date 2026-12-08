@@ -441,10 +441,15 @@ export async function sendNotification(
     ),
   ];
   const baseKey = `lark-notify-${randomUUID()}`;
+  const hasBody = outgoing[0]?.attachment === undefined;
   const messageIds: string[] = [];
   let attachmentCount = 0;
   for (const [index, item] of outgoing.entries()) {
-    const argsOf = sendArgsOf(item, owner, reply.value);
+    const itemReplyTo =
+      item.attachment !== undefined && hasBody && messageIds[0] !== undefined
+        ? messageIds[0]
+        : reply.value;
+    const argsOf = sendArgsOf(item, owner, itemReplyTo);
     try {
       const value = await deps
         .getCli()
@@ -462,6 +467,16 @@ export async function sendNotification(
             await deps.onCardSent?.(id, {
               summary: item.cardSummary ?? '',
               ...(task === undefined ? {} : { taskId: task.id, taskTitle: task.title }),
+            });
+          } catch {
+            // 索引写入失败不影响通知发送主流程。
+          }
+        } else if (item.attachment !== undefined && task !== undefined) {
+          try {
+            await deps.onCardSent?.(id, {
+              summary: item.attachment.name,
+              taskId: task.id,
+              taskTitle: task.title,
             });
           } catch {
             // 索引写入失败不影响通知发送主流程。

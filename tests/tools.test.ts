@@ -731,66 +731,118 @@ describe('sendNotification attachments', () => {
     args: unknown,
     results?: Array<{ ok: boolean }>,
     resolveTask?: NotifyDeps['resolveTask'],
+    onCardSent?: NotifyDeps['onCardSent'],
   ) {
     const { cli, calls } = makeCli(results);
     return {
       calls,
       result: sendNotification(
-        { getCli: () => cli, getOwner: () => 'ou_1', ...(resolveTask ? { resolveTask } : {}) },
+        {
+          getCli: () => cli,
+          getOwner: () => 'ou_1',
+          ...(resolveTask ? { resolveTask } : {}),
+          ...(onCardSent ? { onCardSent } : {}),
+        },
         args,
         workspace,
       ),
     };
   }
 
-  it('正文之后按顺序各发一条图片与文件消息，成功结果带附件条数与消息标识', async () => {
+  it('正文之后按顺序各发一条图片与文件消息，附件统一回复正文消息并记录任务归属索引', async () => {
     await withWorkspace(async (workspace) => {
       await seed(workspace, ['pic.png', 'doc.pdf']);
-      const { result, calls } = sendIn(workspace, {
-        text: 'hello',
-        attachments: ['pic.png', 'doc.pdf'],
-      });
+      const indexed: Array<{
+        messageId: string;
+        meta: { summary: string; taskId?: string; taskTitle?: string };
+      }> = [];
+      const { result, calls } = sendIn(
+        workspace,
+        {
+          text: 'hello',
+          attachments: ['pic.png', 'doc.pdf'],
+          task_id: 'task-1',
+        },
+        undefined,
+        async () => TASK,
+        (messageId, meta) => {
+          indexed.push({ messageId, meta });
+        },
+      );
       await expect(result).resolves.toEqual({
         ok: true,
         messageId: 'om_sent1',
         messageIds: ['om_sent1', 'om_sent2', 'om_sent3'],
         attachmentCount: 2,
+        taskSessionId: TASK.sessionId,
+        taskTitle: TASK.title,
       });
       expect(calls).toHaveLength(3);
+      expect(calls[0]?.args).toContain('+messages-send');
       expect(calls[0]?.args).toContain('--markdown');
+      expect(calls[1]?.args).toContain('+messages-reply');
+      expect(calls[1]?.args).toContain('--message-id');
+      expect(calls[1]?.args).toContain('om_sent1');
       expect(calls[1]?.args).toContain('--image');
       expect(calls[1]?.args).toContain('pic.png');
       expect(calls[1]?.options.cwd).toBe(workspace);
+      expect(calls[2]?.args).toContain('+messages-reply');
+      expect(calls[2]?.args).toContain('--message-id');
+      expect(calls[2]?.args).toContain('om_sent1');
       expect(calls[2]?.args).toContain('--file');
       expect(calls[2]?.args).toContain('doc.pdf');
       expect(calls[2]?.options.cwd).toBe(workspace);
+      expect(indexed).toEqual([
+        {
+          messageId: 'om_sent2',
+          meta: { summary: 'pic.png', taskId: TASK.id, taskTitle: TASK.title },
+        },
+        {
+          messageId: 'om_sent3',
+          meta: { summary: 'doc.pdf', taskId: TASK.id, taskTitle: TASK.title },
+        },
+      ]);
     });
   });
 
-  it('只发附件时正文可省略', async () => {
+  it('只发附件时正文可省略，且保持原 reply_to 行为不变', async () => {
     await withWorkspace(async (workspace) => {
-      await seed(workspace, ['only.pdf']);
-      const { result, calls } = sendIn(workspace, { attachments: ['only.pdf'] });
-      await expect(result).resolves.toMatchObject({ ok: true, attachmentCount: 1 });
-      expect(calls).toHaveLength(1);
-      expect(calls[0]?.args).toContain('--file');
+      await seed(workspace, ['only.pdf', 'second.png']);
+      const plain = sendIn(workspace, { attachments: ['only.pdf'] });
+      await expect(plain.result).resolves.toMatchObject({ ok: true, attachmentCount: 1 });
+      expect(plain.calls).toHaveLength(1);
+      expect(plain.calls[0]?.args).toContain('+messages-send');
+      expect(plain.calls[0]?.args).toContain('--file');
+
+      const replied = sendIn(workspace, {
+        reply_to: 'om_user_1',
+        attachments: ['only.pdf', 'second.png'],
+      });
+      await expect(replied.result).resolves.toMatchObject({ ok: true, attachmentCount: 2 });
+      expect(replied.calls).toHaveLength(2);
+      for (const call of replied.calls) {
+        expect(call.args).toContain('+messages-reply');
+        expect(call.args).toContain('om_user_1');
+      }
     });
   });
 
-  it('带 reply_to 时附件也用回复接口指向同一条消息', async () => {
+  it('正文带 reply_to 且含附件时，正文回复原消息、附件统一回复正文消息', async () => {
     await withWorkspace(async (workspace) => {
-      await seed(workspace, ['a.png']);
+      await seed(workspace, ['a.png', 'b.pdf']);
       const { result, calls } = sendIn(workspace, {
         text: 'see',
         reply_to: 'om_1',
-        attachments: ['a.png'],
+        attachments: ['a.png', 'b.pdf'],
       });
-      await expect(result).resolves.toMatchObject({ ok: true, attachmentCount: 1 });
-      expect(calls).toHaveLength(2);
-      for (const call of calls) {
-        expect(call.args).toContain('+messages-reply');
-        expect(call.args).toContain('om_1');
-      }
+      await expect(result).resolves.toMatchObject({ ok: true, attachmentCount: 2 });
+      expect(calls).toHaveLength(3);
+      expect(calls[0]?.args).toContain('+messages-reply');
+      expect(calls[0]?.args).toContain('om_1');
+      expect(calls[1]?.args).toContain('+messages-reply');
+      expect(calls[1]?.args).toContain('om_sent1');
+      expect(calls[2]?.args).toContain('+messages-reply');
+      expect(calls[2]?.args).toContain('om_sent1');
     });
   });
 
