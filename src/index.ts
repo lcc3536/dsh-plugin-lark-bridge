@@ -11,8 +11,9 @@ import { CardIndexStore } from './card-index.ts';
 import { LarkCli, resolveNativeLarkCli } from './cli.ts';
 import { cardIndexPath, type PluginConfig, readConfig, statePath } from './config.ts';
 import { PLUGIN_LABEL } from './constants.ts';
+import type { LarkSuperAgentService, WorkspaceRegistryLike } from './lark-super-agent/api.ts';
 import { larkLastCreatedAtOf, larkMessageIdsOf } from './message.ts';
-import { readActiveTasks, resolveTask } from './notify-tasks.ts';
+import { findTaskByThreadOrRoot, readActiveTasks, resolveTask } from './notify-tasks.ts';
 import { LOG_RETENTION_DAYS, logDirForWorkspace, ObservabilityLogger } from './observability.ts';
 import { createHybridReactionClient } from './openapi-reactions.ts';
 import {
@@ -148,6 +149,43 @@ export function apply(ctx: Context, config?: unknown): void {
     reactions,
     onEvent: (event) => observability.recordBridgeEvent(event),
     lookupCard: (messageId) => cardIndex.lookup(messageId),
+    routeThreadBatch: async (request) => {
+      const task = await findTaskByThreadOrRoot({
+        ...(request.threadId === '' ? {} : { threadId: request.threadId }),
+        ...(request.rootId === '' ? {} : { rootId: request.rootId }),
+      });
+      if (task === undefined) return { handled: false };
+      const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
+      if (service === undefined) {
+        throw new Error('larkSuperAgent service is unavailable; cannot route thread message');
+      }
+      if (task.archived === true) {
+        await service.restoreArchivedTask(task.id);
+        ctx.logger.info(
+          `[${PLUGIN_LABEL}] auto-restored archived task ${task.id} (session ${task.sessionId}) from thread`,
+        );
+      }
+      const combinedText = request.messages.map((item) => item.text).join('\n');
+      const firstMessageId = request.messages[0]?.id;
+      await service.updateTask({
+        taskId: task.id,
+        status: 'in_progress',
+        addMessage: {
+          text: combinedText,
+          ...(firstMessageId === undefined ? {} : { messageId: firstMessageId }),
+        },
+        ...(request.threadId !== '' && task.threadId !== request.threadId
+          ? { threadId: request.threadId }
+          : {}),
+      });
+      const delivered = await sessions.injectToSession(
+        task.sessionId,
+        combinedText,
+        request.messages.map((item) => item.id),
+        request.timing,
+      );
+      return { handled: true, sessionId: delivered.sessionId, taskId: task.id };
+    },
   });
 
   reconcile = async (): Promise<void> => {
@@ -170,6 +208,31 @@ export function apply(ctx: Context, config?: unknown): void {
     isBridgeAgent,
     onCardSent: (messageId, meta) => cardIndex.record(messageId, meta),
     onDelivered: (sessionId) => reactions.onReplied(sessionId),
+    onRootMessageGone: async (taskId, sessionId, reason) => {
+      const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
+      const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined;
+      ctx.logger.warn(
+        `[${PLUGIN_LABEL}] root message gone for task ${taskId} (session ${sessionId}): ${reason}; ending task and archiving session`,
+      );
+      if (service !== undefined) {
+        try {
+          await service.endTask(taskId, 'cancelled');
+        } catch (error) {
+          ctx.logger.warn(
+            `[${PLUGIN_LABEL}] endTask(${taskId}) after root message gone failed: ${describeError(error)}`,
+          );
+        }
+      }
+      if (typeof registry?.archiveSession === 'function') {
+        try {
+          await registry.archiveSession(sessionId, { stopActivity: true });
+        } catch (error) {
+          ctx.logger.warn(
+            `[${PLUGIN_LABEL}] archiveSession(${sessionId}) after root message gone failed: ${describeError(error)}`,
+          );
+        }
+      }
+    },
   });
   const unregisterTool = ctx.tools.register(notifyTool, {
     when: ({ agent }) => isBridgeAgent(agent),

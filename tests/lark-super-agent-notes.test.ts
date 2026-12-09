@@ -572,4 +572,35 @@ describe('lark-super-agent notes', { timeout: 30000 }, () => {
       'workspace-b',
     ]);
   });
+
+  it('持久化 rootMessageId 与 threadId，并在归档后按 taskId 读取与恢复时保留', async () => {
+    const root = await temporaryDirectory();
+    const store = new NotesStore(root, {
+      now: () => new Date('2026-04-17T10:00:00.000+08:00'),
+      taskId: () => 'task-20260417100000-abcd',
+    });
+    const created = await store.createTask({
+      title: 'Thread task',
+      sessionId: 'session-thrd',
+      workspaceId: null,
+      cwd: '/tmp/thrd',
+      message: { text: '开始', messageId: 'om_root_99' },
+    });
+    await store.updateTask({ taskId: created.taskId, threadId: 'omt_99' });
+    const beforeArchive = (await readTaskState(root)).tasks[0];
+    expect(beforeArchive?.rootMessageId).toBe('om_root_99');
+    expect(beforeArchive?.threadId).toBe('omt_99');
+
+    await store.endTask(created.taskId, 'completed');
+    const archived = await store.readArchivedTaskById(created.taskId);
+    expect(archived?.rootMessageId).toBe('om_root_99');
+    expect(archived?.threadId).toBe('omt_99');
+    expect(archived?.endReason).toBe('completed');
+
+    if (archived === undefined) throw new Error('expected archived task');
+    await store.restoreTask(archived);
+    const restored = (await readTaskState(root)).tasks[0];
+    expect(restored?.rootMessageId).toBe('om_root_99');
+    expect(restored?.threadId).toBe('omt_99');
+  });
 });

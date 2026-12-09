@@ -2,7 +2,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { LarkCli } from '../src/cli.ts';
 import { BridgeError } from '../src/errors.ts';
@@ -572,6 +572,75 @@ describe('sendNotification 任务关联', () => {
       { text: '正文', mode: 'card', summary: '卡片' },
     );
     expect(resilient).toMatchObject({ ok: true, messageId: 'om_sent1' });
+  });
+
+  it('任务带 rootMessageId 时默认自动在根消息 Thread 内回复（含附件）', async () => {
+    const threadedTask = { ...TASK, rootMessageId: 'om_root_1' };
+    const { cli, calls } = makeCli();
+    const dir = await mkdtemp(join(tmpdir(), 'lark-tools-thread-'));
+    const file = join(dir, 'note.txt');
+    await writeFile(file, 'hello', 'utf8');
+    try {
+      const result = await sendNotification(
+        {
+          getCli: () => cli,
+          getOwner: () => 'ou_1',
+          resolveTask: async () => threadedTask,
+        },
+        { text: '进展更新', task_id: 'task-1', attachments: [file] },
+      );
+      expect(result).toMatchObject({ ok: true, messageId: 'om_sent1', attachmentCount: 1 });
+      expect(calls).toHaveLength(2);
+      expect(calls[0]?.args).toContain('+messages-reply');
+      expect(calls[0]?.args).toContain('om_root_1');
+      expect(calls[0]?.args).toContain('--reply-in-thread');
+      expect(calls[1]?.args).toContain('+messages-reply');
+      expect(calls[1]?.args).toContain('om_root_1');
+      expect(calls[1]?.args).toContain('--reply-in-thread');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('根消息被撤回或删除（230011）时触发 onRootMessageGone 并返回 root-message-gone', async () => {
+    const threadedTask = { ...TASK, rootMessageId: 'om_root_gone' };
+    const onRootMessageGone = vi.fn();
+    const cli = new LarkCli(async () => ({
+      stdout: '{"ok":false,"error":{"message":"code 230011: message recalled"}}',
+      stderr: '',
+      code: 1,
+    }));
+    const result = await sendNotification(
+      {
+        getCli: () => cli,
+        getOwner: () => 'ou_1',
+        resolveTask: async () => threadedTask,
+        onRootMessageGone,
+      },
+      { text: '进展更新', task_id: 'task-1' },
+    );
+    expect(result).toMatchObject({ ok: false, error: { code: 'root-message-gone' } });
+    expect(onRootMessageGone).toHaveBeenCalledTimes(1);
+    expect(onRootMessageGone).toHaveBeenCalledWith(
+      'task-1',
+      'session-task-1',
+      expect.stringContaining('230011'),
+    );
+  });
+
+  it('无 task_id 时传 reply_to + reply_in_thread: true 携带 --reply-in-thread', async () => {
+    const { cli, calls } = makeCli();
+    const result = await sendNotification(
+      {
+        getCli: () => cli,
+        getOwner: () => 'ou_1',
+      },
+      { text: '请问在哪个工作区？', reply_to: 'om_user_1', reply_in_thread: true },
+    );
+    expect(result).toEqual({ ok: true, messageId: 'om_sent1' });
+    expect(calls[0]?.args).toContain('+messages-reply');
+    expect(calls[0]?.args).toContain('om_user_1');
+    expect(calls[0]?.args).toContain('--reply-in-thread');
   });
 });
 

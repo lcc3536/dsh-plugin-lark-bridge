@@ -486,6 +486,33 @@ export class SuperAgentService implements LarkSuperAgentService {
     };
   }
 
+  /** 按任务标识自动恢复已归档任务（无论结束原因），若其会话已归档则一并解除归档。 */
+  async restoreArchivedTask(taskId: string): Promise<{ taskId: string; sessionId: string }> {
+    const id = taskId.trim();
+    if (id === '') throw new Error('restoreArchivedTask needs a task id');
+    const root = await this.storageRoot();
+    const notes = this.notes(root);
+    const archivedTask = await notes.readArchivedTaskById(id);
+    if (archivedTask === undefined) {
+      throw new Error(`archived task not found: ${id}`);
+    }
+    const registry = this.ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined;
+    const archivedSessions = new Set<string>(registry?.archivedSessionIds ?? []);
+    if (archivedSessions.has(archivedTask.sessionId)) {
+      if (typeof registry?.unarchiveSession !== 'function') {
+        throw new Error('workspaceRegistry cannot unarchive sessions');
+      }
+      await registry.unarchiveSession(archivedTask.sessionId);
+    }
+    const restored = await notes.restoreTask(archivedTask);
+    try {
+      await removeArchiveNotices(root, (notice) => notice.taskId === restored.taskId);
+    } catch {
+      // 清理归档通知失败不影响任务恢复主流程。
+    }
+    return { taskId: restored.taskId, sessionId: archivedTask.sessionId };
+  }
+
   /** 校验工作区在宿主注册表中存在。 */
   registeredWorkspace(workspaceId: string): { id: unknown; path: string } {
     const registry = this.ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined;

@@ -6,7 +6,14 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import type { AuthSnapshot } from '../src/auth.ts';
-import { acceptEvent, EventBridge, type FeishuEvent, formatLarkMessage } from '../src/bridge.ts';
+import {
+  acceptEvent,
+  EventBridge,
+  type FeishuEvent,
+  formatLarkMessage,
+  type ThreadRouteRequest,
+  type ThreadRouteResult,
+} from '../src/bridge.ts';
 import { StateStore } from '../src/state.ts';
 
 /** 就绪的鉴权快照。 */
@@ -80,6 +87,7 @@ async function bridge(
     injectImpl?: () => Promise<{ sessionId: string; created: boolean }>;
     json?: () => Promise<unknown>;
     windowMs?: number;
+    routeThreadBatch?: (request: ThreadRouteRequest) => Promise<ThreadRouteResult>;
   } = {},
 ) {
   const dir = await mkdtemp(path.join(tmpdir(), 'lark-bridge-events-'));
@@ -95,6 +103,9 @@ async function bridge(
     sessions: { inject } as never,
     logger,
     messageWindowMs: options.windowMs ?? WINDOW_MS,
+    ...(options.routeThreadBatch === undefined
+      ? {}
+      : { routeThreadBatch: options.routeThreadBatch }),
   });
   return { instance, inject, logger, store, json };
 }
@@ -232,6 +243,21 @@ describe('formatLarkMessage', () => {
     expect(text).toContain('<forwarded_messages message_id="om_1"/>');
     expect(text).not.toContain('Merged forward');
   });
+
+  it('带 thread_id 与 root_id 时写入属性', () => {
+    const text = formatLarkMessage(
+      event({
+        message_id: 'om_reply',
+        thread_id: 'omt_1',
+        root_id: 'om_root',
+        reply_to: 'om_root',
+        content: '继续改',
+      }),
+    );
+    expect(text).toMatch(
+      /^<lark-message message_id="om_reply" thread_id="omt_1" root_id="om_root" reply_to="om_root" time="/,
+    );
+  });
 });
 
 describe('EventBridge.handleEvent', () => {
@@ -252,6 +278,66 @@ describe('EventBridge.handleEvent', () => {
     expect(text.match(/<lark-message /g)).toHaveLength(2);
     expect(text.indexOf('om_a')).toBeLessThan(text.indexOf('om_b'));
     expect(text).toContain('\n<lark-message ');
+  });
+
+  it('Thread 内命中已绑定任务时直达 routeThreadBatch，完全绕过 SA inject，且跳过根消息引用拉取', async () => {
+    const routeThreadBatch = vi.fn(
+      async (): Promise<ThreadRouteResult> => ({
+        handled: true,
+        sessionId: 'worker-42',
+        taskId: 'task-1',
+      }),
+    );
+    const { instance, inject, json } = await bridge(ready(), true, {
+      windowMs: 20,
+      routeThreadBatch,
+    });
+    await instance.handleEvent(
+      event({
+        message_id: 'om_in_thread',
+        thread_id: 'omt_1',
+        root_id: 'om_root_1',
+        reply_to: 'om_root_1',
+        content: '再加个单测',
+      }),
+    );
+    expect(json).not.toHaveBeenCalled();
+    expect(routeThreadBatch).toHaveBeenCalledTimes(1);
+    expect(routeThreadBatch.mock.calls[0]?.[0]).toMatchObject({
+      threadId: 'omt_1',
+      rootId: 'om_root_1',
+      messages: [expect.objectContaining({ id: 'om_in_thread', text: '再加个单测' })],
+    });
+    expect(inject).not.toHaveBeenCalled();
+  });
+
+  it('Thread 未绑定任务（handled: false）时回退注入 SA，且不同 Thread 不合并成同一批', async () => {
+    const routeThreadBatch = vi.fn(async (): Promise<ThreadRouteResult> => ({ handled: false }));
+    const { instance, inject } = await bridge(ready(), true, {
+      windowMs: 20,
+      routeThreadBatch,
+    });
+    const first = instance.handleEvent(
+      event({
+        message_id: 'om_t1',
+        thread_id: 'omt_a',
+        root_id: 'om_r1',
+        content: '用项目 A',
+        timestamp: '1730000001000',
+      }),
+    );
+    const second = instance.handleEvent(
+      event({
+        message_id: 'om_t2',
+        thread_id: 'omt_b',
+        root_id: 'om_r2',
+        content: '用项目 B',
+        timestamp: '1730000001500',
+      }),
+    );
+    await Promise.all([first, second]);
+    expect(routeThreadBatch).toHaveBeenCalledTimes(2);
+    expect(inject).toHaveBeenCalledTimes(2);
   });
 
   it('批次内按创建时间升序拼接', async () => {

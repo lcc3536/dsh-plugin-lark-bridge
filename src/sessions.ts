@@ -534,6 +534,43 @@ export class SessionManager {
   }
 
   /**
+   * 把飞书 Thread 内消息直接注入指定任务会话（绕过 SA 调度会话）。
+   * @param sessionId - 目标任务会话标识。
+   * @param block - 要投递给任务会话的正文。
+   * @param messageIds - 本批包含的飞书 message_id。
+   * @param timing - 本批消息的飞书 createdAt 首尾时间范围。
+   */
+  async injectToSession(
+    sessionId: string,
+    block: string,
+    messageIds?: string | readonly string[],
+    timing?: InjectionTiming,
+  ): Promise<InjectionResult> {
+    const controller = this.deps.ctx.get('sessionController') as SessionController | undefined;
+    if (controller === undefined) {
+      throw new BridgeError('session-unavailable', 'sessionController 不可用，无法直达任务会话');
+    }
+    const resolved = await controller.resolveAgent(SessionId(sessionId));
+    if ('error' in resolved) {
+      throw new BridgeError(
+        'session-unavailable',
+        `无法加载任务会话 ${sessionId}：${describeError(resolved.error)}`,
+      );
+    }
+    const message = createUserMessage({
+      content: [{ type: 'text', text: block }],
+      source: larkSource(messageIds, timing?.lastCreatedAt),
+    });
+    const route = this.deliver(resolved.agent, message, sessionId, block, messageIds, timing);
+    if (route === 'steer' || route === 'prepend') {
+      await settleSteering(resolved.agent as SteeringAgent, message, {
+        warn: (text) => this.deps.logger.warn(`lark-bridge: ${text}`),
+      });
+    }
+    return { sessionId, created: false };
+  }
+
+  /**
    * 判断会话是否是当前桥接会话。
    * @param session - 宿主的会话实例。
    * @returns 状态文件记录的就是该会话时为 true。

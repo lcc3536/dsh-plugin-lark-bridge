@@ -48,6 +48,10 @@ export interface Task {
   /** 已成功投递给调度会话的报告。 */
   deliveredReportIds: string[];
   messages: TaskMessage[];
+  /** 触发该任务的飞书私聊根消息 message_id（用于 P2P Thread 长期挂载）。 */
+  readonly rootMessageId?: string;
+  /** 飞书 P2P Thread 标识（omt_xxx）；首次收到 Thread 内回复时回写。 */
+  threadId?: string;
   readonly createdAt: string;
   updatedAt: string;
 }
@@ -68,6 +72,8 @@ export interface CreateTaskInput {
   workspaceId: string | null;
   cwd: string;
   message: { text: string; messageId?: string };
+  rootMessageId?: string;
+  threadId?: string;
 }
 
 /** 修改任务的参数。 */
@@ -76,6 +82,7 @@ export interface UpdateTaskInput {
   status?: TaskStatus;
   title?: string;
   addMessage?: { text: string; messageId?: string };
+  threadId?: string;
 }
 
 /** 上报类型：进度与提问。上报不结束任务。 */
@@ -172,6 +179,8 @@ export interface LarkSuperAgentService {
   pruneTasks(): Promise<{ ended: number }>;
   /** 解除归档，恢复因归档结束的任务，并按需重新置顶。 */
   restoreSession(sessionId: string, options: RestoreSessionOptions): Promise<RestoreSessionResult>;
+  /** 按任务标识恢复已归档任务（无论结束原因），若其会话已归档则一并解除归档。 */
+  restoreArchivedTask(taskId: string): Promise<{ taskId: string; sessionId: string }>;
   setWorkspaceNote(input: {
     workspaceId: string;
     summary: string;

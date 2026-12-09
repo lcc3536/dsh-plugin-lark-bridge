@@ -2,7 +2,7 @@
  * `lark_notify` 的任务解析与活跃任务只读快照：读取调度工作区台账，取任务名与任务会话。
  * 不依赖 lark-super-agent 行，直接读状态文件与台账。导出 ResolvedTask、ActiveTasksSnapshot、resolveTask 与 readActiveTasks。
  */
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BridgeError } from './errors.ts';
 import { readBridgeState } from './lark-super-agent/bridge.ts';
@@ -17,6 +17,10 @@ export interface ResolvedTask {
   readonly id: string;
   readonly title: string;
   readonly sessionId: string;
+  /** 触发该任务的私聊根消息 message_id（用于 P2P Thread 长期挂载）。 */
+  readonly rootMessageId?: string;
+  /** 飞书 P2P Thread 标识（omt_xxx）。 */
+  readonly threadId?: string;
   /** 仅当从归档目录 `archive/<taskId>/task.json` 命中时为 true。 */
   readonly archived?: boolean;
 }
@@ -48,6 +52,8 @@ export async function readActiveTasks(home?: string): Promise<ActiveTasksSnapsho
       id: task.id,
       title: task.title,
       sessionId: task.sessionId,
+      ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
+      ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
     })),
   };
 }
@@ -81,10 +87,20 @@ async function readArchivedTask(
   ) {
     return undefined;
   }
+  const rootMessageId =
+    typeof record.rootMessageId === 'string' && record.rootMessageId.trim() !== ''
+      ? record.rootMessageId.trim()
+      : undefined;
+  const threadId =
+    typeof record.threadId === 'string' && record.threadId.trim() !== ''
+      ? record.threadId.trim()
+      : undefined;
   return {
     id: record.id,
     title: record.title,
     sessionId: record.sessionId,
+    ...(rootMessageId === undefined ? {} : { rootMessageId }),
+    ...(threadId === undefined ? {} : { threadId }),
     archived: true,
   };
 }
@@ -108,9 +124,62 @@ export async function resolveTask(taskId: string, home?: string): Promise<Resolv
   }
   const task = ledger.tasks.find((item) => item.id === taskId);
   if (task !== undefined) {
-    return { id: task.id, title: task.title, sessionId: task.sessionId };
+    return {
+      id: task.id,
+      title: task.title,
+      sessionId: task.sessionId,
+      ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
+      ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
+    };
   }
   const archived = await readArchivedTask(hostRoot, taskId);
   if (archived !== undefined) return archived;
   throw new BridgeError('task-not-found', `任务不存在或已结束：${taskId}`);
+}
+
+/** 按飞书 P2P Thread 的 thread_id / root_id 查找任务：先查活跃台账，未命中再查归档目录。 */
+export async function findTaskByThreadOrRoot(
+  query: { readonly threadId?: string; readonly rootId?: string },
+  home?: string,
+): Promise<ResolvedTask | undefined> {
+  const threadId = query.threadId?.trim() ?? '';
+  const rootId = query.rootId?.trim() ?? '';
+  if (threadId === '' && rootId === '') return undefined;
+
+  const state = await readBridgeState(home);
+  if (state.workspaceRoot === null) return undefined;
+  const hostRoot = toHostWorkspacePath(state.workspaceRoot);
+  const ledger = await readTaskState(hostRoot);
+  if (ledger.invalid === true) return undefined;
+
+  const matches = (item: {
+    readonly threadId?: string;
+    readonly rootMessageId?: string;
+  }): boolean =>
+    (threadId !== '' && item.threadId === threadId) ||
+    (rootId !== '' && item.rootMessageId === rootId);
+
+  const active = ledger.tasks.find(matches);
+  if (active !== undefined) {
+    return {
+      id: active.id,
+      title: active.title,
+      sessionId: active.sessionId,
+      ...(active.rootMessageId === undefined ? {} : { rootMessageId: active.rootMessageId }),
+      ...(active.threadId === undefined ? {} : { threadId: active.threadId }),
+    };
+  }
+
+  let names: string[];
+  try {
+    names = await readdir(join(hostRoot, 'archive'));
+  } catch {
+    return undefined;
+  }
+  names.sort((a, b) => b.localeCompare(a));
+  for (const name of names) {
+    const archived = await readArchivedTask(hostRoot, name);
+    if (archived !== undefined && matches(archived)) return archived;
+  }
+  return undefined;
 }

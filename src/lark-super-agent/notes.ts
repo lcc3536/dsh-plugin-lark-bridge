@@ -90,6 +90,8 @@ const taskSchema = z.object({
   reportIds: z.array(line),
   deliveredReportIds: z.array(line).optional(),
   messages: z.array(messageSchema).min(1),
+  rootMessageId: line.optional(),
+  threadId: line.optional(),
   createdAt: time,
   updatedAt: time,
 });
@@ -161,13 +163,23 @@ async function readJson(path: string): Promise<{ value: unknown } | { invalid: t
 /** 去掉可选字段上的 undefined，满足 exactOptionalPropertyTypes；旧任务按已投递初始化。 */
 function normalizeTask(task: z.infer<typeof taskSchema>): Task {
   return {
-    ...task,
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    sessionId: task.sessionId,
+    workspaceId: task.workspaceId,
+    cwd: task.cwd,
+    reportIds: task.reportIds,
     deliveredReportIds: task.deliveredReportIds ?? [...task.reportIds],
     messages: task.messages.map((message) =>
       message.messageId === undefined
         ? { text: message.text, time: message.time }
         : { messageId: message.messageId, text: message.text, time: message.time },
     ),
+    ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
+    ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
   };
 }
 
@@ -298,6 +310,15 @@ export class NotesStore {
       const at = isoTime(date);
       const id = this.taskId(date);
       if (!TASK_ID_PATTERN.test(id)) throw new Error(`invalid task id: ${id}`);
+      const rawRoot = input.rootMessageId ?? input.message.messageId;
+      const rootMessageId =
+        typeof rawRoot === 'string' && rawRoot.trim() !== ''
+          ? validateLine(rawRoot, 'root message id')
+          : undefined;
+      const threadId =
+        typeof input.threadId === 'string' && input.threadId.trim() !== ''
+          ? validateLine(input.threadId, 'thread id')
+          : undefined;
       const task: Task = {
         id,
         title: validateLine(input.title, 'task title'),
@@ -309,6 +330,8 @@ export class NotesStore {
         reportIds: [],
         deliveredReportIds: [],
         messages: [messageOf(input.message, at)],
+        ...(rootMessageId === undefined ? {} : { rootMessageId }),
+        ...(threadId === undefined ? {} : { threadId }),
         createdAt: at,
         updatedAt: at,
       };
@@ -319,9 +342,14 @@ export class NotesStore {
     });
   }
 
-  /** 修改未结束任务的状态、标题与消息。 */
+  /** 修改未结束任务的状态、标题、消息或话题标识。 */
   async updateTask(input: UpdateTaskInput): Promise<{ taskId: string; status: TaskStatus }> {
-    if (input.status === undefined && input.addMessage === undefined && input.title === undefined) {
+    if (
+      input.status === undefined &&
+      input.addMessage === undefined &&
+      input.title === undefined &&
+      input.threadId === undefined
+    ) {
       throw new Error('task_update needs at least one change');
     }
     return runSerial(this.root, async () => {
@@ -337,6 +365,7 @@ export class NotesStore {
         throw new Error(`invalid task status transition: ${task.status} -> ${input.status}`);
       }
       if (input.title !== undefined) task.title = validateLine(input.title, 'task title');
+      if (input.threadId !== undefined) task.threadId = validateLine(input.threadId, 'thread id');
       const at = isoTime(this.now());
       if (input.addMessage !== undefined) task.messages.push(messageOf(input.addMessage, at));
       if (input.status !== undefined) task.status = input.status;
@@ -415,6 +444,16 @@ export class NotesStore {
     });
   }
 
+  /** 按 taskId 读取单条归档任务；缺失、非法或校验失败时返回 undefined。 */
+  async readArchivedTaskById(taskId: string): Promise<ArchivedTask | undefined> {
+    if (!TASK_ID_PATTERN.test(taskId)) return undefined;
+    const parsed = await readJson(join(this.root, 'archive', taskId, 'task.json'));
+    if (parsed === undefined || 'invalid' in parsed) return undefined;
+    const result = archivedTaskSchema.safeParse(parsed.value);
+    if (!result.success) return undefined;
+    return archivedTaskOf(result.data);
+  }
+
   /** 读取该会话最近归档的任务；没有可读归档记录时返回 undefined。 */
   async latestArchivedTask(sessionId: string): Promise<ArchivedTask | undefined> {
     const directory = join(this.root, 'archive');
@@ -487,6 +526,8 @@ export class NotesStore {
         reportIds: [...task.reportIds],
         deliveredReportIds: [...task.deliveredReportIds],
         messages: task.messages.map((message) => ({ ...message })),
+        ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
+        ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
         createdAt: task.createdAt,
         updatedAt: isoTime(this.now()),
       });

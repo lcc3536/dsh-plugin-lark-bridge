@@ -395,7 +395,7 @@ describe('SA-调度会话子行', () => {
     expect(start).toContain(
       'Tell the user the workspace and the task through lark_notify with the task_id',
     );
-    expect(start).toContain("a title, a prompt, and the user's message_id");
+    expect(start).toContain('a title, a prompt, and the triggering message_id');
     expect(SA_DISPATCH_PROMPT).not.toContain('Tell the user the task id and the workspace');
   });
 
@@ -526,7 +526,7 @@ describe('SA-调度会话子行', () => {
     );
     expect(respond).toContain('one lark_notify per task');
     expect(respond).toContain('pass its task_id');
-    expect(respond).toContain('Leave that prefix out of your text');
+    expect(respond).toContain('Leave that label out of your text');
     expect(respond).toContain(
       'including for a task that just ended via task_end or session_unmanage',
     );
@@ -632,9 +632,11 @@ describe('SA-调度会话子行', () => {
 
   it('提示词默认新任务，只按引用或点名归入未结束任务', () => {
     const choose = section('Choose tasks');
-    expect(choose).toContain('Treat every user message as a new task by default');
+    expect(choose).toContain('routed directly to that task');
+    expect(choose).toContain(
+      'Treat every outer user message that reaches you as a new task by default',
+    );
     expect(choose).toContain("quotes that task's message or names its title or task id");
-    expect(choose).toContain('A message that quotes a finished task starts a new task');
     expect(choose).toMatch(/cannot tell.*ask the user/);
     expect(choose).toContain('Handle it as described under "Add messages to a task"');
   });

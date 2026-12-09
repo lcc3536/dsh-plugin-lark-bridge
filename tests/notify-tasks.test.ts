@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { readActiveTasks, resolveTask } from '../src/notify-tasks.ts';
+import { findTaskByThreadOrRoot, readActiveTasks, resolveTask } from '../src/notify-tasks.ts';
 
 const directories: string[] = [];
 
@@ -133,5 +133,61 @@ describe('readActiveTasks', () => {
     const root = await temporary();
     const homeBroken = await setup(root, '{ not json');
     await expect(readActiveTasks(homeBroken)).resolves.toEqual({ available: false, tasks: [] });
+  });
+});
+
+describe('findTaskByThreadOrRoot', () => {
+  it('按 threadId 或 rootMessageId 命中活跃任务，并透出根消息与话题标识', async () => {
+    const root = await temporary();
+    const threadedTask = {
+      ...task,
+      rootMessageId: 'om_root_1',
+      threadId: 'omt_thread_1',
+    };
+    const home = await setup(root, { version: 2, tasks: [threadedTask] });
+    await expect(findTaskByThreadOrRoot({ threadId: 'omt_thread_1' }, home)).resolves.toEqual({
+      id: task.id,
+      title: '修复登录',
+      sessionId: 'worker-1',
+      rootMessageId: 'om_root_1',
+      threadId: 'omt_thread_1',
+    });
+    await expect(findTaskByThreadOrRoot({ rootId: 'om_root_1' }, home)).resolves.toEqual({
+      id: task.id,
+      title: '修复登录',
+      sessionId: 'worker-1',
+      rootMessageId: 'om_root_1',
+      threadId: 'omt_thread_1',
+    });
+  });
+
+  it('活跃台账未命中时回退检索 archive 目录并返回 archived: true', async () => {
+    const root = await temporary();
+    const home = await setup(root, { version: 2, tasks: [] });
+    const archiveDir = join(root, 'archive', task.id);
+    await mkdir(archiveDir, { recursive: true });
+    await writeFile(
+      join(archiveDir, 'task.json'),
+      JSON.stringify({
+        ...task,
+        rootMessageId: 'om_root_arch',
+        threadId: 'omt_arch',
+        archivedAt: '2026-01-01T01:00:00.000+08:00',
+        endReason: 'completed',
+      }),
+      'utf8',
+    );
+    await expect(findTaskByThreadOrRoot({ rootId: 'om_root_arch' }, home)).resolves.toEqual({
+      id: task.id,
+      title: '修复登录',
+      sessionId: 'worker-1',
+      rootMessageId: 'om_root_arch',
+      threadId: 'omt_arch',
+      archived: true,
+    });
+    await expect(
+      findTaskByThreadOrRoot({ threadId: 'omt_missing' }, home),
+    ).resolves.toBeUndefined();
+    await expect(findTaskByThreadOrRoot({}, home)).resolves.toBeUndefined();
   });
 });

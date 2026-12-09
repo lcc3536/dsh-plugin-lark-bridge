@@ -65,6 +65,12 @@ export interface NotifyDeps {
     messageId: string,
     meta: { readonly summary: string; readonly taskId?: string; readonly taskTitle?: string },
   ) => void | Promise<void>;
+  /** 任务根消息被用户撤回或删除时触发：结束并归档该任务及其会话。 */
+  readonly onRootMessageGone?: (
+    taskId: string,
+    sessionId: string,
+    reason: string,
+  ) => void | Promise<void>;
 }
 
 /** 工具依赖：发送依赖加桥接会话判定。 */
@@ -109,6 +115,12 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
     )
     .optional(),
   reply_to: z.string().describe('要回复的用户消息 message_id；省略时直接发送').optional(),
+  reply_in_thread: z
+    .boolean()
+    .describe(
+      '是否在目标消息下以私聊话题（Thread）形式回复；带 task_id 时默认自动回复到该任务的根消息 Thread',
+    )
+    .optional(),
   mode: z
     .enum(['auto', 'text', 'card'])
     .describe(
@@ -386,6 +398,10 @@ export async function sendNotification(
   }
   const reply = readOptionalText(record, 'reply_to', 'invalid-reply-to');
   if (reply.error !== undefined) return reply.error;
+  const rawReplyInThread = record['reply_in_thread'];
+  if (rawReplyInThread !== undefined && typeof rawReplyInThread !== 'boolean') {
+    return failure('invalid-reply-in-thread', 'reply_in_thread 必须是布尔值');
+  }
   const rawMode = record['mode'];
   if (rawMode !== undefined && rawMode !== 'auto' && rawMode !== 'text' && rawMode !== 'card') {
     return failure('invalid-mode', 'mode 只能是 auto、text 或 card');
@@ -440,16 +456,25 @@ export async function sendNotification(
       }),
     ),
   ];
+  const effectiveReplyTo =
+    reply.value ??
+    (task !== undefined && task.rootMessageId !== undefined ? task.rootMessageId : undefined);
+  const inThread =
+    effectiveReplyTo !== undefined &&
+    (task !== undefined && task.rootMessageId !== undefined
+      ? rawReplyInThread !== false
+      : rawReplyInThread === true);
   const baseKey = `lark-notify-${randomUUID()}`;
   const hasBody = outgoing[0]?.attachment === undefined;
   const messageIds: string[] = [];
   let attachmentCount = 0;
   for (const [index, item] of outgoing.entries()) {
-    const itemReplyTo =
-      item.attachment !== undefined && hasBody && messageIds[0] !== undefined
+    const itemReplyTo = inThread
+      ? effectiveReplyTo
+      : item.attachment !== undefined && hasBody && messageIds[0] !== undefined
         ? messageIds[0]
-        : reply.value;
-    const argsOf = sendArgsOf(item, owner, itemReplyTo);
+        : effectiveReplyTo;
+    const argsOf = sendArgsOf(item, owner, itemReplyTo, inThread);
     try {
       const value = await deps
         .getCli()
@@ -485,8 +510,25 @@ export async function sendNotification(
       }
       if (item.attachment !== undefined) attachmentCount += 1;
     } catch (error) {
-      const code = reply.value === undefined ? 'send-failed' : 'reply-failed';
       const base = describeError(error);
+      if (
+        index === 0 &&
+        task !== undefined &&
+        task.archived !== true &&
+        effectiveReplyTo === task.rootMessageId &&
+        isRootMessageGoneError(base)
+      ) {
+        try {
+          await deps.onRootMessageGone?.(task.id, task.sessionId, base);
+        } catch {
+          // 清理失败不掩盖根消息已失效的原始错误。
+        }
+        return failure(
+          'root-message-gone',
+          `任务根消息已被撤回或删除，已自动结束任务 ${task.id}（${base}）`,
+        );
+      }
+      const code = effectiveReplyTo === undefined ? 'send-failed' : 'reply-failed';
       if (index === 0) return failure(code, base);
       const first = messageIds[0];
       return {
@@ -510,15 +552,22 @@ export async function sendNotification(
   };
 }
 
+/** 判断飞书错误是否说明任务根消息已被撤回或删除。 */
+function isRootMessageGoneError(message: string): boolean {
+  return /\b(?:230011|230050|230110)\b|recalled|deleted|撤回|删除/i.test(message);
+}
+
 /** 一次调用的参数与运行选项：正文走 stdin，附件走文件所在目录。 */
 function sendArgsOf(
   item: Outgoing,
   owner: string,
   replyTo: string | undefined,
+  replyInThread: boolean,
 ): { argv: string[]; options: { input?: string; cwd?: string } } {
   const target = replyTo === undefined ? ['--user-id', owner] : ['--message-id', replyTo];
   const command = replyTo === undefined ? '+messages-send' : '+messages-reply';
-  const prefix = ['im', command, '--as', 'bot', ...target];
+  const threadFlag = replyTo !== undefined && replyInThread ? ['--reply-in-thread'] : [];
+  const prefix = ['im', command, '--as', 'bot', ...target, ...threadFlag];
   const attachment = item.attachment;
   if (attachment !== undefined) {
     return {
@@ -536,7 +585,7 @@ export function buildNotifyTool(deps: NotifyToolDeps): ToolDefinition {
   return {
     name: NOTIFY_TOOL_NAME,
     description:
-      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息；mode 默认 auto，由插件按内容形态自动路由（短文发气泡，中长文/含代码块或表格/带状态或 summary/table 自动升格为 Card 2.0）；卡片支持 6 态主题色与单胶囊、可选一句话 summary（省略时不硬抠正文）、table 原生数据表格（≥4 列自动宽屏）以及正文按最高级标题平铺折叠（全部默认收起）；attachments 按顺序逐个发送本地文件，最多 10 个；task_id 关联活跃或已归档任务，插件自动补写任务名（气泡在开头、卡片在底部）。成功返回第一条消息标识与已发附件条数。',
+      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息、reply_in_thread 开启私聊话题（Thread）回复；带 task_id 时插件自动在任务根消息 Thread 内发送正文与全部附件，并补写任务名（气泡在开头、卡片在底部）；mode 默认 auto，由插件按内容形态自动路由（短文发气泡，中长文/含代码块或表格/带状态或 summary/table 自动升格为 Card 2.0）；卡片支持 6 态主题色与单胶囊、可选一句话 summary（省略时不硬抠正文）、table 原生数据表格（≥4 列自动宽屏）以及正文按最高级标题平铺折叠（全部默认收起）；attachments 按顺序逐个发送本地文件，最多 10 个。成功返回第一条消息标识与已发附件条数。',
     parameters: parametersOf(NOTIFY_ARGS_SCHEMA),
     output: {
       schema: {
