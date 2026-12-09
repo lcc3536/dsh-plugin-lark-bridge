@@ -27,29 +27,14 @@
               maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
-          - id: tool-bash
-            name: '@deepseek-ai/dsh-tool-bash'
-            disabled: !!js process.platform === 'win32'
-          - id: tool-pwsh
-            name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
               applyPatch: false
-          - id: tool-fs-search
-            name: '@deepseek-ai/dsh-tool-fs-search'
-            config:
-              sampleOverCapGlobResults: false
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-            config:
-              fetch: true
-              searchTimeoutMs: 60000
-          - id: skill-filesystem
-            name: '@deepseek-ai/dsh-skill-filesystem'
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
           - id: compaction
             name: cordis:group
             group: true
@@ -73,24 +58,5 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-          - id: meta-tools
-            name: dsh-plugin-meta-tools
-            config:
-              workspace_list: true
-              workspace_create: true
-              workspace_remove: true
-              workspace_rename: true
-              session_list: true
-              session_get: true
-              # session_create 由 sa-dispatch 子行提供，按普通/复杂任务配置模型与预设并支持显式覆盖；这里关闭以免重名。
-              session_create: false
-              session_stop: true
-              session_send: true
-              session_pin: true
-              session_archive: true
-              list_models: true
-              # 开关名为 session_switch_model，工具名是 session_model；session_model 键已被默认模型配置占用。
-              session_switch_model: true
-              list_presets: true
           - id: sa-dispatch
             name: dsh-plugin-lark-bridge/sa-dispatch

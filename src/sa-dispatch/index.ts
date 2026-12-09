@@ -1,12 +1,21 @@
-/** SA-调度会话预设子行：注册调度提示词与调度专属工具；模型与预设能力由 meta-tools 子行提供。 */
+/**
+ * SA-调度会话预设子行：注册极简中文调度提示词与 7 个正交控制面工具
+ * （worker_create / worker_send / worker_update / worker_stop / worker_end / model_list / model_set）。
+ */
 import type { Context } from '../types.ts';
 import { SA_DISPATCH_PROMPT } from './prompt.ts';
 import {
-  buildSessionCreateTool,
+  buildWorkerCreateTool,
   type LlmLike,
   type SessionControllerLike,
 } from './session-create.ts';
-import { type DispatchContext, registerDispatchTools } from './tools.ts';
+import {
+  buildModelSetTool,
+  buildWorkerSendTool,
+  buildWorkerStopTool,
+  type DispatchContext,
+  registerDispatchTools,
+} from './tools.ts';
 
 /** 子行标识，与预设补丁一致。 */
 export const name = 'sa-dispatch';
@@ -25,27 +34,30 @@ export function apply(ctx: Context): void {
       text: SA_DISPATCH_PROMPT,
     });
     registerDispatchTools(dispatchCtx);
-    // 覆写 meta-tools 的 session_create：预设补丁关闭了 meta-tools 的同名工具，这里提供带任务会话预设的版本。
     dispatchCtx.inject(['sessionController'], (scoped) => {
       const sessionController = scoped.get('sessionController') as
         | SessionControllerLike
         | undefined;
       if (sessionController === undefined) return;
-      try {
-        scoped.tools.register(
-          buildSessionCreateTool({
-            sessionController,
-            llm: scoped.get('llm') as LlmLike | undefined,
-            reads: { get: (name: string) => scoped.get(name) },
-            service,
-            logger: dispatchCtx.logger,
-          }),
-        );
-      } catch (error) {
-        dispatchCtx.logger.warn(
-          'sa-dispatch cannot register session_create; disable session_create in the meta-tools row',
-          error,
-        );
+      const reads = { get: (serviceName: string) => scoped.get(serviceName) };
+      const definitions = [
+        buildWorkerCreateTool({
+          sessionController,
+          llm: scoped.get('llm') as LlmLike | undefined,
+          reads,
+          service,
+          logger: dispatchCtx.logger,
+        }),
+        buildWorkerSendTool({ service, sessionController }),
+        buildWorkerStopTool({ service, sessionController }),
+        buildModelSetTool({ service, sessionController, reads }),
+      ];
+      for (const definition of definitions) {
+        try {
+          scoped.tools.register(definition);
+        } catch (error) {
+          dispatchCtx.logger.warn(`sa-dispatch cannot register ${definition.name}`, error);
+        }
       }
     });
   });

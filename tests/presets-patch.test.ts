@@ -89,28 +89,22 @@ describe('SA 预设补丁', () => {
     expect(rows[0]?.config).toEqual({ workspaceRoot: '' });
   });
 
-  it('调度预设只含契约子行与平台条件', () => {
+  it('调度预设已物理收权，仅挂载核心控制面与只读文件工具', () => {
     expect(dispatch.plugins.map((entry) => [entry.id, entry.name])).toEqual([
       ['persona', '@deepseek-ai/dsh-persona'],
       ['agent-instructions', '@deepseek-ai/dsh-agent-instructions'],
       ['time-context', '@deepseek-ai/dsh-time-context'],
-      ['tool-bash', '@deepseek-ai/dsh-tool-bash'],
-      ['tool-pwsh', '@deepseek-ai/dsh-tool-pwsh'],
       ['tool-fs', '@deepseek-ai/dsh-tool-fs'],
-      ['tool-fs-search', '@deepseek-ai/dsh-tool-fs-search'],
-      ['tool-web', '@deepseek-ai/dsh-tool-web'],
-      ['skill-filesystem', '@deepseek-ai/dsh-skill-filesystem'],
-      ['tool-skill', '@deepseek-ai/dsh-tool-skill'],
       ['compaction', 'cordis:group'],
-      ['meta-tools', 'dsh-plugin-meta-tools'],
       ['sa-dispatch', 'dsh-plugin-lark-bridge/sa-dispatch'],
     ]);
-    expect(dispatch.plugins.find((entry) => entry.id === 'tool-bash')?.disabled).toBe(
-      "process.platform === 'win32'",
-    );
-    expect(dispatch.plugins.find((entry) => entry.id === 'tool-pwsh')?.disabled).toBe(
-      "process.platform !== 'win32'",
-    );
+    expect(dispatch.plugins.find((entry) => entry.id === 'tool-fs')?.config).toEqual({
+      read: true,
+      readImage: true,
+      write: false,
+      edit: false,
+      applyPatch: false,
+    });
   });
 
   it('调度预设的 compaction-basic 使用调优后的压缩参数，其余压缩子行相同', () => {
@@ -140,35 +134,22 @@ describe('SA 预设补丁', () => {
     expect(withoutThreshold(dispatchChildren)).toEqual(withoutThreshold(standardChildren));
   });
 
-  it('meta-tools 关闭 session_create 由 sa-dispatch 覆写，其余十三项全开', () => {
-    const metaTools = dispatch.plugins.find((entry) => entry.id === 'meta-tools');
-    expect(metaTools?.config).toEqual({
-      workspace_list: true,
-      workspace_create: true,
-      workspace_remove: true,
-      workspace_rename: true,
-      session_list: true,
-      session_get: true,
-      session_create: false,
-      session_stop: true,
-      session_send: true,
-      session_pin: true,
-      session_archive: true,
-      list_models: true,
-      // 开关名是 session_switch_model，工具名是 session_model。
-      session_switch_model: true,
-      list_presets: true,
-    });
-  });
-
-  it('调度预设无 ask-user，skill-filesystem 不含 customSkillDirs', () => {
-    expect(dispatch.plugins.some((entry) => entry.id === 'tool-ask-user')).toBe(false);
+  it('调度预设不挂载 meta-tools、skill、web、fs-search、shell 与 ask-user', () => {
+    for (const forbidden of [
+      'meta-tools',
+      'tool-bash',
+      'tool-pwsh',
+      'tool-fs-search',
+      'tool-web',
+      'skill-filesystem',
+      'tool-skill',
+      'tool-ask-user',
+    ]) {
+      expect(dispatch.plugins.some((entry) => entry.id === forbidden)).toBe(false);
+    }
     expect(dispatch.plugins.some((entry) => entry.name === '@deepseek-ai/dsh-tool-ask-user')).toBe(
       false,
     );
-    const skill = dispatch.plugins.find((entry) => entry.id === 'skill-filesystem');
-    expect(skill?.name).toBe('@deepseek-ai/dsh-skill-filesystem');
-    expect(asRecord(skill ?? {}).config).toBeUndefined();
   });
 
   it('不设默认预设，不修改标准预设或预设注册服务', () => {

@@ -674,7 +674,8 @@ describe('buildNotifyTool', () => {
     });
     expect(parameters.properties?.['reply_to']).toMatchObject({ type: 'string' });
     expect(parameters.properties?.['summary']).toMatchObject({ type: 'string' });
-    expect(parameters.properties?.['task_id']).toMatchObject({ type: 'string' });
+    expect(parameters.properties?.['worker_id']).toMatchObject({ type: 'string' });
+    expect(parameters.properties?.['task_id']).toBeUndefined();
     expect(parameters.properties?.['mode']).toMatchObject({ enum: ['auto', 'text', 'card'] });
     expect(parameters.properties?.['table']).toMatchObject({ type: 'object' });
     expect(parameters.required).toBeUndefined();
@@ -991,5 +992,40 @@ describe('sendNotification attachments', () => {
       expect(value.error?.firstMessageId).toBe('om_sent1');
       expect(value.error?.message).toContain('已发送 1/2 条');
     });
+  });
+
+  it('优先使用 worker_id 解析关联任务，非字符串或空串时报 invalid-worker-id', async () => {
+    const resolveTask = vi.fn(async (id: string) => ({
+      id,
+      title: '收权重构',
+      sessionId: 'sess-w1',
+      rootMessageId: 'om_root_w1',
+    }));
+    const calls: string[][] = [];
+    const cli = {
+      json: vi.fn(async (argv: string[]) => {
+        calls.push(argv);
+        return { message_id: 'om_ok_w1' };
+      }),
+    };
+    const okResult = await sendNotification(
+      { getCli: () => cli as never, getOwner: () => 'ou_1', resolveTask },
+      { text: '已完成', worker_id: 'task-w1', task_id: 'task-legacy' },
+    );
+    expect(okResult).toMatchObject({
+      ok: true,
+      messageId: 'om_ok_w1',
+      taskSessionId: 'sess-w1',
+      taskTitle: '收权重构',
+    });
+    expect(resolveTask).toHaveBeenCalledWith('task-w1');
+    expect(calls[0]).toContain('--reply-in-thread');
+    expect(calls[0]).toContain('om_root_w1');
+
+    const badResult = await sendNotification(
+      { getCli: () => cli as never, getOwner: () => 'ou_1', resolveTask },
+      { text: 'hi', worker_id: '   ' },
+    );
+    expect(badResult).toMatchObject({ ok: false, error: { code: 'invalid-worker-id' } });
   });
 });

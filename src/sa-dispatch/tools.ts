@@ -1,8 +1,25 @@
-/** SA-调度会话的工具：任务维护、会话管理与工作区笔记。参数与结果的契约转换只在这里做。 */
-import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools';
+/**
+ * SA-调度会话的控制面工具：worker_update / worker_end / worker_send / worker_stop / model_list / model_set。
+ * 所有 Worker 工具统一以 worker_id（底层对应 taskId）为对外主键，屏蔽原始 session_* / workspace_* 细节。
+ */
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent';
+import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+import { defineTool, ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 
-import type { LarkSuperAgentService, TaskStatus } from '../lark-super-agent/api.ts';
+import type {
+  LarkSuperAgentService,
+  Task,
+  TaskStatus,
+  WorkspaceRegistryLike,
+} from '../lark-super-agent/api.ts';
 import type { Context } from '../types.ts';
+import {
+  type DispatchServiceReads,
+  type LlmLike,
+  MESSAGE_SOURCE,
+  messageOf,
+  type SessionControllerLike,
+} from './session-create.ts';
 
 export type DispatchContext = Context & { readonly larkSuperAgent: LarkSuperAgentService };
 
@@ -12,258 +29,391 @@ function renderJson(value: unknown) {
   return [{ type: 'text' as const, text: JSON.stringify(value) ?? 'null' }];
 }
 
-/** 注册任务、会话管理与工作区笔记工具。 */
-export function registerDispatchTools(ctx: DispatchContext): void {
-  const service = ctx.larkSuperAgent;
+function textOf(input: unknown): string {
+  return typeof input === 'string' ? input.trim() : '';
+}
 
-  ctx.tools.register(
-    defineTool({
-      name: 'task_update',
-      description:
-        'Update an unfinished task: its status, title, or messages. Ending a task needs task_end.',
-      parameters: {
-        task_id: { type: 'string', required: true, description: 'Existing task id.' },
-        status: {
-          type: 'string',
-          enum: [...STATUS_VALUES],
-          description:
-            'in_progress after a progress report, waiting_user after a question report, failed when the session failed a turn.',
-        },
-        add_message: {
-          type: 'object',
-          additionalProperties: false,
-          description: 'A follow-up, supplement, or answer to append to the task.',
-          properties: {
-            text: { type: 'string', required: true, description: 'Message text.' },
-            message_id: { type: 'string', description: 'Optional remote message id.' },
-          },
-        },
-        title: { type: 'string', description: 'Replacement task title.' },
+/** 按 worker_id 查找活跃任务；不存在时返回 undefined。 */
+async function findActiveWorker(
+  service: LarkSuperAgentService,
+  workerId: string,
+): Promise<Task | undefined> {
+  const { tasks } = await service.taskLogContext();
+  return tasks.find((task) => task.id === workerId);
+}
+
+/** 按 worker_id 解析活跃任务；找不到时抛错。 */
+async function requireActiveWorker(
+  service: LarkSuperAgentService,
+  workerId: string,
+): Promise<Task> {
+  const task = await findActiveWorker(service, workerId);
+  if (task === undefined) {
+    throw new Error(`worker ${workerId} not found`);
+  }
+  return task;
+}
+
+/** 解析目标会话的 Agent；失败抛出宿主错误。 */
+async function resolveWorkerAgent(
+  sessionController: SessionControllerLike,
+  sessionId: string,
+  signal: AbortSignal,
+): Promise<Agent> {
+  signal.throwIfAborted();
+  const resolved = await sessionController.resolveAgent(sessionId as never);
+  signal.throwIfAborted();
+  if ('error' in resolved) throw resolved.error;
+  return resolved.agent;
+}
+
+/** 构建 `worker_update` 工具。 */
+export function buildWorkerUpdateTool(service: LarkSuperAgentService): ToolDefinition {
+  return defineTool({
+    name: 'worker_update',
+    description:
+      '更新活跃 Worker 的状态、标题或台账备注（含延迟指令）。只写台账，不向 Worker 发送消息；结束 Worker 请调用 worker_end。',
+    parameters: {
+      worker_id: { type: 'string', required: true, description: '活跃 Worker 的 id。' },
+      status: {
+        type: 'string',
+        enum: [...STATUS_VALUES],
+        description:
+          'in_progress（收到进度上报）/ waiting_user（收到提问等待用户回复）/ failed（轮次执行失败）。',
       },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            taskId: { type: 'string', required: true },
-            status: { type: 'string', required: true, enum: [...STATUS_VALUES] },
-          },
-        },
-        render: (_args, value) => renderJson(value),
+      title: { type: 'string', description: '新的任务标题。' },
+      note: {
+        type: 'string',
+        description: '追加到台账的备注或延迟指令（不发给 Worker）。',
       },
-      execute: (args) => {
-        if (
-          args.status === undefined &&
-          args.add_message === undefined &&
-          args.title === undefined
-        ) {
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          workerId: { type: 'string', required: true },
+          status: { type: 'string', required: true, enum: [...STATUS_VALUES] },
+        },
+      },
+      render: (_args, value) => renderJson(value),
+    },
+    execute: async (args) => {
+      const workerId = textOf(args.worker_id);
+      if (workerId === '') throw new ToolArgsError(['worker_id must not be empty']);
+      const title = args.title === undefined ? undefined : textOf(args.title);
+      if (args.title !== undefined && title === '') {
+        throw new ToolArgsError(['title must not be empty']);
+      }
+      const note = args.note === undefined ? undefined : textOf(args.note);
+      if (args.note !== undefined && note === '') {
+        throw new ToolArgsError(['note must not be empty']);
+      }
+      if (args.status === undefined && title === undefined && note === undefined) {
+        throw new ToolArgsError(['worker_update needs at least one of status, title, or note']);
+      }
+      const updated = await service.updateTask({
+        taskId: workerId,
+        ...(args.status === undefined ? {} : { status: args.status }),
+        ...(title === undefined ? {} : { title }),
+        ...(note === undefined ? {} : { addMessage: { text: note } }),
+      });
+      return { workerId: updated.taskId, status: updated.status };
+    },
+  });
+}
+
+/** 构建 `worker_end` 工具：结束任务并自动归档停止对应 Worker 会话。 */
+export function buildWorkerEndTool(
+  service: LarkSuperAgentService,
+  reads: DispatchServiceReads,
+): ToolDefinition {
+  return defineTool({
+    name: 'worker_end',
+    description:
+      '结束一个 Worker 并归档其台账与报告，同时自动停止并归档对应的 Worker 会话。仅在用户确认完成（completed）或明确取消（cancelled）时调用。',
+    parameters: {
+      worker_id: { type: 'string', required: true, description: '活跃 Worker 的 id。' },
+      reason: {
+        type: 'string',
+        required: true,
+        enum: ['completed', 'cancelled'],
+        description: 'completed（用户确认完成）或 cancelled（用户要求结束/取消）。',
+      },
+    },
+    output: {
+      schema: { type: 'json' as const },
+      render: (_args, value) => renderJson(value),
+    },
+    execute: async (args) => {
+      const workerId = textOf(args.worker_id);
+      if (workerId === '') throw new ToolArgsError(['worker_id must not be empty']);
+      const existing = await findActiveWorker(service, workerId);
+      const { taskId } = await service.endTask(workerId, args.reason);
+      const sessionId = existing?.sessionId;
+      let archived = false;
+      let warning: string | undefined;
+      if (sessionId !== undefined) {
+        const registry = reads.get('workspaceRegistry') as WorkspaceRegistryLike | undefined;
+        if (typeof registry?.archiveSession === 'function') {
+          try {
+            await registry.archiveSession(sessionId, { stopActivity: true });
+            archived = true;
+          } catch (error) {
+            warning = `worker ${taskId} ended, but archiving session '${sessionId}' failed: ${messageOf(error)}`;
+          }
+        }
+      }
+      return {
+        workerId: taskId,
+        ...(sessionId === undefined ? {} : { sessionId }),
+        archived,
+        ...(warning === undefined ? {} : { warning }),
+      };
+    },
+  });
+}
+
+/** 构建 `worker_send` 工具：一步完成台账落库与向 Worker 会话投递指令。 */
+export function buildWorkerSendTool(deps: {
+  readonly service: LarkSuperAgentService;
+  readonly sessionController: SessionControllerLike;
+}): ToolDefinition {
+  const { service, sessionController } = deps;
+  return defineTool({
+    name: 'worker_send',
+    description:
+      '一步将用户补充指令或回复写入台账并投递给指定活跃 Worker 会话。运行中的 Worker 会在最近一步接收，空闲 Worker 会立即启动新轮次。',
+    parameters: {
+      worker_id: { type: 'string', required: true, description: '活跃 Worker 的 id。' },
+      text: { type: 'string', required: true, description: '发给该 Worker 的指令或回复正文。' },
+      message_id: { type: 'string', description: '可选：来源飞书消息 message_id。' },
+    },
+    output: {
+      schema: { type: 'json' as const },
+      render: (_args, value) => renderJson(value),
+    },
+    execute: async (args, exec) => {
+      const workerId = textOf(args.worker_id);
+      if (workerId === '') throw new ToolArgsError(['worker_id must not be empty']);
+      const text = textOf(args.text);
+      if (text === '') throw new ToolArgsError(['text must not be empty']);
+      const messageId = textOf(args.message_id);
+      const task = await requireActiveWorker(service, workerId);
+      let agent: Agent;
+      try {
+        agent = await resolveWorkerAgent(sessionController, task.sessionId, exec.signal);
+      } catch (error) {
+        throw new Error(
+          `Could not resolve session '${task.sessionId}' for worker '${workerId}': ${messageOf(error)}`,
+        );
+      }
+      await service.updateTask({
+        taskId: workerId,
+        addMessage: {
+          text,
+          ...(messageId === '' ? {} : { messageId }),
+        },
+      });
+      try {
+        agent.steer(
+          createUserMessage({
+            content: [{ type: 'text', text }],
+            source: { kind: MESSAGE_SOURCE },
+          }),
+        );
+      } catch (error) {
+        throw new Error(
+          `Could not deliver message to worker '${workerId}' (session '${task.sessionId}'): ${messageOf(error)}`,
+        );
+      }
+      return { workerId, sessionId: task.sessionId, delivered: true };
+    },
+  });
+}
+
+/** 构建 `worker_stop` 工具：紧急取消活跃 Worker 当前轮次。 */
+export function buildWorkerStopTool(deps: {
+  readonly service: LarkSuperAgentService;
+  readonly sessionController: SessionControllerLike;
+}): ToolDefinition {
+  const { service, sessionController } = deps;
+  return defineTool({
+    name: 'worker_stop',
+    description: '紧急取消指定活跃 Worker 当前正在执行的轮次，不归档任务也不丢弃待处理消息。',
+    parameters: {
+      worker_id: { type: 'string', required: true, description: '要紧急停止的活跃 Worker id。' },
+    },
+    output: {
+      schema: { type: 'json' as const },
+      render: (_args, value) => renderJson(value),
+    },
+    execute: async (args) => {
+      const workerId = textOf(args.worker_id);
+      if (workerId === '') throw new ToolArgsError(['worker_id must not be empty']);
+      const task = await requireActiveWorker(service, workerId);
+      try {
+        await sessionController.cancel({ sessionId: task.sessionId });
+      } catch (error) {
+        throw new Error(
+          `Could not stop worker '${workerId}' (session '${task.sessionId}'): ${messageOf(error)}`,
+        );
+      }
+      return { workerId, sessionId: task.sessionId, accepted: true };
+    },
+  });
+}
+
+/** 构建 `model_list` 工具：列出宿主当前可用的全部 provider、模型与推理等级。 */
+export function buildModelListTool(reads: DispatchServiceReads): ToolDefinition {
+  return defineTool({
+    name: 'model_list',
+    description:
+      '列出当前可用的全部模型 provider、model 及支持的推理等级（efforts），用于为 worker_create 或 model_set 选择准确路由。无参数。',
+    parameters: {},
+    output: {
+      schema: { type: 'json' as const },
+      render: (_args, value) => renderJson(value),
+    },
+    execute: async (_args, exec) => {
+      const llm = reads.get('llm') as LlmLike | null | undefined;
+      if (llm == null || typeof llm.listProviders !== 'function') {
+        throw new Error('Model catalog is unavailable: the llm service is not mounted.');
+      }
+      const providers: Array<{
+        provider: string;
+        models: Array<{ model: string; efforts: string[] }>;
+      }> = [];
+      const skipped: Array<{ provider: string; model?: string; error: string }> = [];
+      for (const provider of llm.listProviders()) {
+        exec.signal.throwIfAborted();
+        if (typeof llm.listModels !== 'function') {
+          skipped.push({ provider: provider.id, error: 'listModels is unavailable' });
+          continue;
+        }
+        let models: readonly { readonly id: string }[];
+        try {
+          models = await llm.listModels(provider.id);
+        } catch (error) {
+          skipped.push({ provider: provider.id, error: messageOf(error) });
+          continue;
+        }
+        const entries: Array<{ model: string; efforts: string[] }> = [];
+        for (const model of models) {
+          exec.signal.throwIfAborted();
+          if (typeof llm.resolveModelInfo !== 'function') {
+            entries.push({ model: model.id, efforts: [] });
+            continue;
+          }
+          try {
+            const info = await llm.resolveModelInfo(provider.id, model.id, exec.signal);
+            entries.push({
+              model: model.id,
+              efforts: (info.reasoning?.efforts ?? []).map((effort) => effort.id),
+            });
+          } catch (error) {
+            skipped.push({ provider: provider.id, model: model.id, error: messageOf(error) });
+          }
+        }
+        providers.push({ provider: provider.id, models: entries });
+      }
+      return { providers, skipped };
+    },
+  });
+}
+
+/** 构建 `model_set` 工具：切换指定 Worker 或 dispatch 自身的模型路由。 */
+export function buildModelSetTool(deps: {
+  readonly service: LarkSuperAgentService;
+  readonly sessionController: SessionControllerLike;
+  readonly reads: DispatchServiceReads;
+}): ToolDefinition {
+  const { service, sessionController, reads } = deps;
+  return defineTool({
+    name: 'model_set',
+    description:
+      '切换指定活跃 Worker 或 dispatch 自身（省略 worker_id）的模型路由。新路由从下一步生效；除非用户已给出完整 provider/model，否则先调 model_list 校验。',
+    parameters: {
+      provider: { type: 'string', required: true, description: '来自 model_list 的 provider id。' },
+      model: { type: 'string', required: true, description: '该 provider 下的 model id。' },
+      effort: {
+        type: 'string',
+        description: '可选：该路由支持的推理等级 effort id；省略或空串使用默认等级。',
+      },
+      worker_id: {
+        type: 'string',
+        description: '要切换模型的活跃 Worker id；省略时切换 dispatch 自身模型。',
+      },
+    },
+    output: {
+      schema: { type: 'json' as const },
+      render: (_args, value) => {
+        const view = value as {
+          workerId?: string;
+          sessionId: string;
+          provider: string;
+          model: string;
+          effort?: string;
+        };
+        const target =
+          view.workerId === undefined ? `dispatch (${view.sessionId})` : `worker ${view.workerId}`;
+        const route = `${view.provider}/${view.model}${view.effort === undefined ? '' : ` (${view.effort})`}`;
+        return [{ type: 'text' as const, text: `${target} now uses ${route}` }];
+      },
+    },
+    execute: async (args, exec) => {
+      const provider = textOf(args.provider);
+      const model = textOf(args.model);
+      const effort = textOf(args.effort);
+      if (provider === '' || model === '') {
+        throw new ToolArgsError(['provider and model must both be non-empty']);
+      }
+      const workerId = textOf(args.worker_id);
+      let sessionId: string;
+      if (workerId !== '') {
+        sessionId = (await requireActiveWorker(service, workerId)).sessionId;
+      } else {
+        sessionId = exec.agent?.session?.id ?? '';
+        if (sessionId === '') {
           throw new ToolArgsError([
-            'task_update needs at least one of status, add_message, or title',
+            'worker_id must name an active worker, or be omitted inside a live session',
           ]);
         }
-        return service.updateTask({
-          taskId: args.task_id,
-          ...(args.status === undefined ? {} : { status: args.status }),
-          ...(args.title === undefined ? {} : { title: args.title }),
-          ...(args.add_message === undefined
-            ? {}
-            : {
-                addMessage: {
-                  text: args.add_message.text,
-                  ...(args.add_message.message_id === undefined
-                    ? {}
-                    : { messageId: args.add_message.message_id }),
-                },
-              }),
-        });
-      },
-    }),
-  );
+      }
+      const selection: ModelSelection = {
+        provider,
+        model,
+        ...(effort === '' ? {} : { reasoningEffort: ReasoningEffortId(effort) }),
+      };
+      const llm = reads.get('llm') as LlmLike | null | undefined;
+      if (llm == null || typeof llm.resolveCallConfig !== 'function') {
+        throw new Error('Model selection is unavailable: the llm service is not mounted.');
+      }
+      try {
+        await llm.resolveCallConfig(selection, exec.signal);
+      } catch (error) {
+        throw new Error(`Invalid model selection: ${messageOf(error)}`);
+      }
+      const agent = await resolveWorkerAgent(sessionController, sessionId, exec.signal);
+      const previous = agent.model.current();
+      agent.model.select(selection);
+      return {
+        ...(workerId === '' ? {} : { workerId }),
+        sessionId,
+        provider,
+        model,
+        ...(effort === '' ? {} : { effort }),
+        ...(previous === undefined ? {} : { previous: { ...previous } }),
+      };
+    },
+  });
+}
 
-  ctx.tools.register(
-    defineTool({
-      name: 'task_end',
-      description: 'End a task and archive it with its reports. The session stays unarchived.',
-      parameters: {
-        task_id: { type: 'string', required: true, description: 'Existing task id.' },
-        reason: {
-          type: 'string',
-          required: true,
-          enum: ['completed', 'cancelled'],
-          description:
-            'completed after the user confirms the task is done. cancelled when the user asks to finish or cancel it.',
-        },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: { taskId: { type: 'string', required: true } },
-        },
-        render: (_args, value) => renderJson(value),
-      },
-      execute: async (args) => {
-        const { taskId } = await service.endTask(args.task_id, args.reason);
-        return { taskId };
-      },
-    }),
-  );
-
-  ctx.tools.register(
-    defineTool({
-      name: 'session_manage',
-      description:
-        'Manage an existing session: create its task, named from the session title, so send_report and follow-ups reach the user through this session.',
-      parameters: {
-        session_id: { type: 'string', required: true, description: 'Existing session id.' },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            sessionId: { type: 'string', required: true },
-            taskId: { type: 'string', required: true },
-            title: { type: 'string', required: true },
-          },
-        },
-        render: (_args, value) => renderJson(value),
-      },
-      execute: (args, exec) => service.manageSession(args.session_id, exec.signal),
-    }),
-  );
-
-  ctx.tools.register(
-    defineTool({
-      name: 'session_unmanage',
-      description: 'Stop managing a session: end its task and keep the session.',
-      parameters: {
-        session_id: { type: 'string', required: true, description: 'Managed session id.' },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            sessionId: { type: 'string', required: true },
-            taskId: { type: 'string', required: true },
-          },
-        },
-        render: (_args, value) => renderJson(value),
-      },
-      execute: async (args) => {
-        const task = await service.managedTask(args.session_id);
-        if (task === undefined) {
-          throw new Error(`session ${args.session_id} is not managed`);
-        }
-        await service.endTask(task.id, 'unmanaged');
-        return { sessionId: args.session_id, taskId: task.id };
-      },
-    }),
-  );
-
-  ctx.tools.register(
-    defineTool({
-      name: 'session_restore',
-      description:
-        'Restore an archived session: unarchive it, restore the task that its archive ended with its reports and task log, and pin it again. Use this instead of session_archive remove: true when the session should return as a managed task.',
-      parameters: {
-        session_id: { type: 'string', required: true, description: 'Archived session id.' },
-        pin: {
-          type: 'boolean',
-          description: 'Pin the restored session again. Defaults to true.',
-        },
-      },
-      output: {
-        schema: { type: 'json' as const },
-        render: (_args, value) => renderJson(value),
-      },
-      execute: async (args) => {
-        const restored = await service.restoreSession(args.session_id, {
-          pin: args.pin !== false,
-        });
-        return {
-          sessionId: restored.sessionId,
-          ...(restored.taskId === undefined ? {} : { taskId: restored.taskId }),
-          taskRestored: restored.taskRestored,
-          pinned: restored.pinned,
-          ...(restored.warning === undefined ? {} : { warning: restored.warning }),
-        };
-      },
-    }),
-  );
-
-  ctx.tools.register(
-    defineTool({
-      name: 'workspace_note_set',
-      description:
-        'Create or replace a workspace note. Registered notes also authorize dispatching into that workspace.',
-      parameters: {
-        workspace_id: {
-          type: 'string',
-          required: true,
-          description: 'Existing workspace id from the host workspace registry.',
-        },
-        summary: {
-          type: 'string',
-          required: true,
-          description: 'Concise description of the project in this workspace.',
-        },
-        keywords: {
-          type: 'array',
-          required: true,
-          items: { type: 'string' },
-          description: 'Keywords used to match user tasks to this workspace.',
-        },
-        notes: {
-          type: 'string',
-          description: 'Optional additional guidance for workspace selection.',
-        },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            workspaceId: { type: 'string', required: true },
-            created: { type: 'boolean', required: true },
-          },
-        },
-        render: (_args, value) => renderJson(value),
-      },
-      execute: (args) =>
-        service.setWorkspaceNote({
-          workspaceId: args.workspace_id,
-          summary: args.summary,
-          keywords: args.keywords,
-          ...(args.notes === undefined ? {} : { notes: args.notes }),
-        }),
-    }),
-  );
-
-  ctx.tools.register(
-    defineTool({
-      name: 'workspace_note_remove',
-      description: 'Remove a workspace note and revoke dispatch authorization for that workspace.',
-      parameters: {
-        workspace_id: {
-          type: 'string',
-          required: true,
-          description: 'Workspace id whose note should be removed.',
-        },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            workspaceId: { type: 'string', required: true },
-            removed: { type: 'boolean', required: true },
-          },
-        },
-        render: (_args, value) => renderJson(value),
-      },
-      execute: (args) => service.removeWorkspaceNote(args.workspace_id),
-    }),
-  );
+/** 注册无需 sessionController 的基础调度工具：`worker_update`、`worker_end`、`model_list`。 */
+export function registerDispatchTools(ctx: DispatchContext): void {
+  const service = ctx.larkSuperAgent;
+  const reads: DispatchServiceReads = { get: (name: string) => ctx.get(name) };
+  ctx.tools.register(buildWorkerUpdateTool(service));
+  ctx.tools.register(buildWorkerEndTool(service, reads));
+  ctx.tools.register(buildModelListTool(reads));
 }

@@ -1,15 +1,15 @@
 /**
- * SA-调度会话的 `session_create`：覆写 dsh-plugin-meta-tools 的同名工具。
- * 按任务类型或默认任务类型取模型与预设，支持显式覆盖预设与模型；创建会话后立即建立任务。
+ * SA-调度会话的 `worker_create`：创建并初始化一个执行工作面（Worker）会话，
+ * 按已配置默认任务预设与模型（或显式覆盖模型）写入首条指令并建立任务台账，不自动置顶。
  */
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent';
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { defineTool, ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 
-import { type LarkSuperAgentService, TASK_TYPES, type TaskType } from '../lark-super-agent/api.ts';
+import type { LarkSuperAgentService } from '../lark-super-agent/api.ts';
 
-/** meta-tools 投递消息的来源标识，被管理会话据此包装调度消息。 */
-const MESSAGE_SOURCE = 'dsh-plugin-meta-tools';
+/** 调度投递消息的来源标识，Worker 会话据此包装 `<dispatch_session_message>`。 */
+export const MESSAGE_SOURCE = 'dsh-plugin-meta-tools';
 
 /** 宿主会话控制服务的最小接口。 */
 export interface SessionControllerLike {
@@ -22,16 +22,24 @@ export interface SessionControllerLike {
     readonly sessionId: string;
     readonly title: string;
   }): Promise<{ readonly title: string }>;
+  cancel(request: { readonly sessionId: string }): Promise<unknown>;
   resolveAgent(sessionId: never): Promise<{ readonly agent: Agent } | { readonly error: unknown }>;
 }
 
-/** 宿主模型校验服务的最小接口。 */
+/** 宿主 LLM 服务的最小接口（路由校验 + 模型目录枚举）。 */
 export interface LlmLike {
   resolveCallConfig(config: ModelSelection, signal?: AbortSignal): Promise<unknown>;
+  listProviders?(): Iterable<{ readonly id: string }>;
+  listModels?(providerId: string): Promise<readonly { readonly id: string }[]>;
+  resolveModelInfo?(
+    providerId: string,
+    modelId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly reasoning?: { readonly efforts?: readonly { readonly id: string }[] } }>;
 }
 
 /** 宿主的可读服务集合；缺失时降级。 */
-export interface SessionCreateReads {
+export interface DispatchServiceReads {
   readonly get: (name: string) => unknown;
 }
 
@@ -40,29 +48,21 @@ export interface WarnLogger {
   warn(...args: unknown[]): void;
 }
 
-/** 工具的依赖。 */
-export interface SessionCreateDeps {
+/** `worker_create` 工具依赖。 */
+export interface WorkerCreateDeps {
   readonly sessionController: SessionControllerLike;
   readonly llm?: LlmLike | undefined;
-  readonly reads: SessionCreateReads;
+  readonly reads: DispatchServiceReads;
   readonly service: LarkSuperAgentService;
   readonly logger: WarnLogger;
 }
 
-function messageOf(error: unknown): string {
+export function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** 解析可选的任务类型参数；空串或省略返回 undefined，非法值抛 ToolArgsError。 */
-function taskTypeOf(input: unknown): TaskType | undefined {
-  const value = typeof input === 'string' ? input.trim() : '';
-  if (value === '') return undefined;
-  if ((TASK_TYPES as readonly string[]).includes(value)) return value as TaskType;
-  throw new ToolArgsError(['task_type must be common, complex, or empty']);
-}
-
 /** 解析可选模型参数；provider 与 model 成对出现，effort 依赖完整路由。 */
-function modelSelectionOf(
+export function modelSelectionOf(
   providerInput: unknown,
   modelInput: unknown,
   effortInput: unknown,
@@ -84,7 +84,7 @@ function modelSelectionOf(
 }
 
 /** 在宿主可用预设中匹配配置的预设；不可用或读取失败时返回空。 */
-async function availablePreset(reads: SessionCreateReads, candidate: string): Promise<string> {
+async function availablePreset(reads: DispatchServiceReads, candidate: string): Promise<string> {
   if (candidate === '') return '';
   const presets = reads.get('agentPresets') as
     | { list(): Promise<readonly { readonly id: string; readonly broken?: string }[]> }
@@ -100,8 +100,8 @@ async function availablePreset(reads: SessionCreateReads, candidate: string): Pr
 
 const OUTPUT = { type: 'json' as const };
 
-/** 构建 `session_create` 工具定义。 */
-export function buildSessionCreateTool(deps: SessionCreateDeps): ToolDefinition {
+/** 构建 `worker_create` 工具定义。 */
+export function buildWorkerCreateTool(deps: WorkerCreateDeps): ToolDefinition {
   const { sessionController, llm, reads, service, logger } = deps;
 
   /** 经宿主校验显式或配置的模型；显式失败抛错，配置失败回退为空并记警告。 */
@@ -151,119 +151,91 @@ export function buildSessionCreateTool(deps: SessionCreateDeps): ToolDefinition 
   }
 
   return defineTool({
-    name: 'session_create',
+    name: 'worker_create',
     description:
-      "Create a DSH (DeepSeek Harness) session in a workspace or directory, name it, send its first prompt, and make it the task session. task_type selects the user's preconfigured common or complex task model and preset (or the user's default when empty); agent_preset overrides the preset and provider/model/effort override the model. Omit or pass empty values for all of them unless the user explicitly asks. Returns the session id and the new task id.",
+      '在指定已登记工作区中创建一个新的 Worker 会话，命名、写入首条任务指令并建立台账（绑定触发消息 Thread）。默认使用已配置的任务预设与模型，仅在用户显式指定时传 provider/model/effort。返回 workerId 与 sessionId。',
     parameters: {
+      title: { type: 'string', required: true, description: '简洁的中文或英文任务标题。' },
+      prompt: {
+        type: 'string',
+        required: true,
+        description: '发给该 Worker 的首条任务指令，只包含本任务上下文。',
+      },
       workspace_id: {
         type: 'string',
-        description:
-          "Workspace the session joins. Must have a workspace note. Exclusive with cwd; defaults to the calling session's working directory.",
+        required: true,
+        description: '已在 workspaces.json 登记的目标工作区 id。',
       },
-      cwd: {
-        type: 'string',
-        description: 'Absolute directory the session owns. Exclusive with workspace_id.',
-      },
-      task_type: {
+      message_id: {
         type: 'string',
         description:
-          "Task complexity type: common or complex. Maps to the user's preconfigured common or complex task model and preset. Always pass an empty string (or omit) to use the user's default task type unless the user explicitly specifies the task type.",
-      },
-      agent_preset: {
-        type: 'string',
-        description:
-          'Agent preset id that overrides the task_type preset configuration. Omit unless the user explicitly specifies a preset.',
+          '触发该 Worker 的飞书消息 message_id（在未绑定话题内时传 root_id），用于绑定 1 Worker = 1 Thread。',
       },
       provider: {
         type: 'string',
-        description:
-          'Provider id that overrides the task_type model configuration. Required together with model. Omit unless the user explicitly specifies a model.',
+        description: '可选：覆盖默认模型的 provider id（需与 model 成对提供）。',
       },
       model: {
         type: 'string',
-        description:
-          'Model id that overrides the task_type model configuration. Required together with provider. Omit unless the user explicitly specifies a model.',
+        description: '可选：覆盖默认模型的 model id（需与 provider 成对提供）。',
       },
       effort: {
         type: 'string',
-        description:
-          'Reasoning effort id for the exact provider/model. Requires provider and model. Omit unless the user explicitly specifies it.',
-      },
-      title: { type: 'string', required: true, description: 'Display title for the task.' },
-      prompt: { type: 'string', required: true, description: "The task's first message." },
-      message_id: {
-        type: 'string',
-        description: 'Optional remote message id recorded on the task.',
+        description: '可选：推理等级 effort id（需同时提供 provider 与 model）。',
       },
     },
     output: {
       schema: OUTPUT,
       render: (_args, value) => {
-        const view = value as { sessionId: string; taskId: string; prompted: boolean };
+        const view = value as { workerId: string; sessionId: string; prompted: boolean };
         return [
           {
             type: 'text' as const,
-            text: `created session ${view.sessionId} as ${view.taskId}${view.prompted ? ' (prompted)' : ''}`,
+            text: `created worker ${view.workerId} (session ${view.sessionId}${view.prompted ? ', prompted' : ''})`,
           },
         ];
       },
     },
     async execute(args, exec) {
-      const workspaceId = typeof args.workspace_id === 'string' ? args.workspace_id.trim() : '';
-      const cwd = typeof args.cwd === 'string' ? args.cwd.trim() : '';
-      if (workspaceId !== '' && cwd !== '') {
-        throw new ToolArgsError(['workspace_id and cwd are mutually exclusive']);
-      }
       const title = typeof args.title === 'string' ? args.title.trim() : '';
       if (title === '') throw new ToolArgsError(['title must not be empty']);
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
       if (prompt === '') throw new ToolArgsError(['prompt must not be empty']);
-      const taskType = taskTypeOf(args.task_type);
-      const explicitPreset = typeof args.agent_preset === 'string' ? args.agent_preset.trim() : '';
+      const workspaceId = typeof args.workspace_id === 'string' ? args.workspace_id.trim() : '';
+      if (workspaceId === '') throw new ToolArgsError(['workspace_id must not be empty']);
       const explicit = modelSelectionOf(args.provider, args.model, args.effort);
-      if (workspaceId !== '') await service.assertDispatchable(workspaceId);
+      await service.assertDispatchable(workspaceId);
 
-      // 显式 agent_preset 直接透传宿主校验；否则按任务类型读取配置预设，不可用时回退宿主默认。
-      let agentPreset: string;
-      if (explicitPreset !== '') {
-        agentPreset = explicitPreset;
-      } else {
-        const configuredPreset = service.taskPreset(taskType);
-        agentPreset = await availablePreset(reads, configuredPreset);
-        if (
-          configuredPreset !== '' &&
-          agentPreset === '' &&
-          reads.get('agentPresets') !== undefined
-        ) {
-          logger.warn(
-            `lark-super-agent: task preset ${configuredPreset} is unavailable; using the host default`,
-          );
-        }
+      const configuredPreset = service.taskPreset();
+      const agentPreset = await availablePreset(reads, configuredPreset);
+      if (
+        configuredPreset !== '' &&
+        agentPreset === '' &&
+        reads.get('agentPresets') !== undefined
+      ) {
+        logger.warn(
+          `lark-super-agent: task preset ${configuredPreset} is unavailable; using the host default`,
+        );
       }
 
-      // 显式参数优先；否则按任务类型（为空时取默认任务类型）使用配置的任务模型，不可用时回退宿主默认。
       let selection: ModelSelection | undefined;
       if (explicit !== undefined) {
         selection = await validate(explicit, true, exec.signal);
       } else {
-        const configured = service.taskModel(taskType);
+        const configured = service.taskModel();
         if (configured !== undefined) selection = await validate(configured, false, exec.signal);
       }
 
-      const fallbackCwd = exec.agent?.session.header.cwd;
-      const directory = cwd === '' ? (workspaceId === '' ? fallbackCwd : undefined) : cwd;
       let created: Awaited<ReturnType<SessionControllerLike['create']>>;
       try {
         created = await sessionController.create({
-          ...(workspaceId === '' ? {} : { workspaceId }),
-          ...(directory === undefined ? {} : { cwd: directory }),
+          workspaceId,
           ...(agentPreset === '' ? {} : { agentPreset }),
         });
       } catch (error) {
-        throw new Error(`Could not create the session: ${messageOf(error)}`);
+        throw new Error(`Could not create worker session: ${messageOf(error)}`);
       }
 
-      // 首条提示在创建完成后才发送，模型选择因此先于首轮请求写入。
       if (selection !== undefined) {
         try {
           (await agentOf(created.sessionId, exec.signal)).model.select(selection);
@@ -287,25 +259,25 @@ export function buildSessionCreateTool(deps: SessionCreateDeps): ToolDefinition 
         );
       }
 
-      // 任务先于首条提示建立，首轮结束的自动上报才能找到任务。
-      let taskId: string;
+      const messageId = typeof args.message_id === 'string' ? args.message_id.trim() : '';
+      const fallbackCwd = exec.agent?.session.header.cwd;
+      let workerId: string;
       try {
         const task = await service.createTask({
           title: sessionTitle,
           sessionId: created.sessionId,
-          workspaceId: workspaceId === '' ? null : workspaceId,
-          cwd: (await sessionCwd(created.sessionId)) ?? directory ?? fallbackCwd ?? process.cwd(),
+          workspaceId,
+          cwd: (await sessionCwd(created.sessionId)) ?? fallbackCwd ?? process.cwd(),
           message: {
             text: prompt,
-            ...(typeof args.message_id === 'string' && args.message_id.trim() !== ''
-              ? { messageId: args.message_id.trim() }
-              : {}),
+            ...(messageId === '' ? {} : { messageId }),
           },
+          ...(messageId === '' ? {} : { rootMessageId: messageId }),
         });
-        taskId = task.taskId;
+        workerId = task.taskId;
       } catch (error) {
         throw new Error(
-          `The session '${created.sessionId}' was created, but its task failed: ${messageOf(error)}`,
+          `The session '${created.sessionId}' was created, but its worker record failed: ${messageOf(error)}`,
         );
       }
 
@@ -320,13 +292,13 @@ export function buildSessionCreateTool(deps: SessionCreateDeps): ToolDefinition 
         prompted = true;
       } catch (error) {
         throw new Error(
-          `The session '${created.sessionId}' was created as ${taskId}, but its first prompt failed: ${messageOf(error)}`,
+          `The worker '${workerId}' (session '${created.sessionId}') was created, but its first prompt failed: ${messageOf(error)}`,
         );
       }
 
       return {
+        workerId,
         sessionId: created.sessionId,
-        taskId,
         ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
         title: sessionTitle,
         prompted,

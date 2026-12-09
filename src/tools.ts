@@ -118,7 +118,7 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
   reply_in_thread: z
     .boolean()
     .describe(
-      '是否在目标消息下以私聊话题（Thread）形式回复；带 task_id 时默认自动回复到该任务的根消息 Thread',
+      '是否在目标消息下以私聊话题（Thread）形式回复；带 worker_id 时默认自动回复到该 Worker 的根消息 Thread',
     )
     .optional(),
   mode: z
@@ -142,10 +142,10 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
   table: NOTIFY_TABLE_SCHEMA.describe(
     '原生结构化数据表格（适合多任务总览、方案对比、多文件结果清单）；卡片模式渲染为飞书原生 table（≥4 列自动宽屏），mode=text 时降级为 Markdown 表格',
   ).optional(),
-  task_id: z
+  worker_id: z
     .string()
     .describe(
-      '关联的任务 id（含已归档任务）；插件自动补写「名称 (id)」（气泡在开头，卡片在底部），text 里不要重复',
+      '关联的 Worker id（含已归档 Worker）；插件自动在其根消息 Thread 内发送并补写「名称 (id)」（气泡在开头，卡片在底部），text 里不要重复',
     )
     .optional(),
 });
@@ -420,15 +420,19 @@ export async function sendNotification(
     ...(status === undefined ? {} : { status }),
     ...(table === undefined ? {} : { table }),
   });
-  const taskArg = readOptionalText(record, 'task_id', 'invalid-task-id');
-  if (taskArg.error !== undefined) return taskArg.error;
+  const workerArg = readOptionalText(record, 'worker_id', 'invalid-worker-id');
+  if (workerArg.error !== undefined) return workerArg.error;
+  const legacyTaskArg =
+    workerArg.value === undefined ? readOptionalText(record, 'task_id', 'invalid-task-id') : {};
+  if (legacyTaskArg.error !== undefined) return legacyTaskArg.error;
+  const targetWorkerId = workerArg.value ?? legacyTaskArg.value;
   const owner = deps.getOwner();
   if (owner === undefined || owner === '') {
     return failure('owner-missing', '尚未确定已绑定用户，请在终端登录后重新检测');
   }
   let task: ResolvedTask | undefined;
-  if (taskArg.value !== undefined) {
-    const resolved = await resolveTaskOrFail(deps, taskArg.value);
+  if (targetWorkerId !== undefined) {
+    const resolved = await resolveTaskOrFail(deps, targetWorkerId);
     if (resolved.error !== undefined) return resolved.error;
     task = resolved.task;
   }
@@ -585,7 +589,7 @@ export function buildNotifyTool(deps: NotifyToolDeps): ToolDefinition {
   return {
     name: NOTIFY_TOOL_NAME,
     description:
-      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息、reply_in_thread 开启私聊话题（Thread）回复；带 task_id 时插件自动在任务根消息 Thread 内发送正文与全部附件，并补写任务名（气泡在开头、卡片在底部）；mode 默认 auto，由插件按内容形态自动路由（短文发气泡，中长文/含代码块或表格/带状态或 summary/table 自动升格为 Card 2.0）；卡片支持 6 态主题色与单胶囊、可选一句话 summary（省略时不硬抠正文）、table 原生数据表格（≥4 列自动宽屏）以及正文按最高级标题平铺折叠（全部默认收起）；attachments 按顺序逐个发送本地文件，最多 10 个。成功返回第一条消息标识与已发附件条数。',
+      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息、reply_in_thread 开启私聊话题（Thread）回复；带 worker_id 时插件自动在该 Worker 根消息 Thread 内发送正文与全部附件，并补写名称（气泡在开头、卡片在底部）；mode 默认 auto，由插件按内容形态自动路由（短文发气泡，中长文/含代码块或表格/带状态或 summary/table 自动升格卡片）；卡片支持 6 态主题色与单胶囊、可选一句话 summary（省略时不硬抠正文）、table 原生数据表格（≥4 列自动宽屏）以及正文按最高级标题平铺折叠（全部默认收起）；attachments 按顺序逐个发送本地文件，最多 10 个。成功返回第一条消息标识与已发附件条数。',
     parameters: parametersOf(NOTIFY_ARGS_SCHEMA),
     output: {
       schema: {
