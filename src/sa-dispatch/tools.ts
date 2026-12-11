@@ -12,6 +12,7 @@ import type {
   TaskStatus,
   WorkspaceRegistryLike,
 } from '../lark-super-agent/api.ts';
+import { type SteeringAgent, settleSteering } from '../steering.ts';
 import type { Context } from '../types.ts';
 import {
   type DispatchServiceReads,
@@ -19,6 +20,7 @@ import {
   MESSAGE_SOURCE,
   messageOf,
   type SessionControllerLike,
+  type WarnLogger,
 } from './session-create.ts';
 
 export type DispatchContext = Context & { readonly larkSuperAgent: LarkSuperAgentService };
@@ -178,8 +180,9 @@ export function buildWorkerEndTool(
 export function buildWorkerSendTool(deps: {
   readonly service: LarkSuperAgentService;
   readonly sessionController: SessionControllerLike;
+  readonly logger?: WarnLogger;
 }): ToolDefinition {
-  const { service, sessionController } = deps;
+  const { service, sessionController, logger } = deps;
   return defineTool({
     name: 'worker_send',
     description:
@@ -230,17 +233,26 @@ export function buildWorkerSendTool(deps: {
           ...(messageId === '' ? {} : { messageId }),
         },
       });
+      const message = createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: MESSAGE_SOURCE },
+      });
       try {
-        agent.steer(
-          createUserMessage({
-            content: [{ type: 'text', text }],
-            source: { kind: MESSAGE_SOURCE },
-          }),
-        );
+        agent.steer(message);
       } catch (error) {
         throw new Error(
           `Could not deliver message to worker '${workerId}' (session '${task.sessionId}'): ${messageOf(error)}`,
         );
+      }
+      const candidate = agent as Partial<SteeringAgent>;
+      if (
+        typeof candidate.status === 'string' &&
+        candidate.inbox !== undefined &&
+        typeof candidate.followup === 'function'
+      ) {
+        await settleSteering(candidate as SteeringAgent, message, {
+          warn: (warning) => logger?.warn(`sa-dispatch: ${warning}`),
+        });
       }
       return {
         workerId,

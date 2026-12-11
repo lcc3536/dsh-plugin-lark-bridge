@@ -68,6 +68,28 @@ describe('dispatch-receipt', () => {
       0,
     );
     expect(receiptSummaryOf(normalSend!)).toBe('已转交');
+
+    // Worker 正在运行中收到 worker_send（steer 插入当前 Turn 下一步）时展示当前轮次而非 +1
+    const runningSend = extractDispatchReceipt(
+      'worker_send',
+      { worker_id: 'worker-3', text: '顺便看下日志' },
+      { workerId: 'worker-3', sessionId: 'sess-w3', title: '调研' },
+      1,
+      'gemini-4-neon',
+      true,
+    );
+    expect(runningSend?.turn).toBe(1);
+    expect(receiptMetaLineOf(runningSend!)).toBe('worker-3 · 第 1 轮 · gemini-4-neon');
+
+    const runningSendZero = extractDispatchReceipt(
+      'worker_send',
+      { worker_id: 'worker-4', text: '追问' },
+      { workerId: 'worker-4', sessionId: 'sess-w4' },
+      0,
+      undefined,
+      true,
+    );
+    expect(runningSendZero?.turn).toBe(1);
   });
 
   it('buildDispatchReceiptCards 直接铺开展示完整 prompt 并在底部附极简元数据', () => {

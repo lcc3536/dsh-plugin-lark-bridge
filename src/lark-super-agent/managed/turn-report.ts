@@ -61,6 +61,16 @@ export class TurnReporter {
     if (!isRecord(event)) return;
     const data = isRecord(event.data) ? event.data : event;
     const type = event.type ?? data.type;
+    if (type === 'user/message') {
+      const source = isRecord(data.source) ? data.source : undefined;
+      if (source?.kind === 'runtime-context') return;
+      const existing = this.turns.get(sessionId);
+      if (existing !== undefined && !existing.settled) {
+        existing.reported = false;
+        existing.text = '';
+      }
+      return;
+    }
     const turn = typeof data.turn === 'number' ? data.turn : undefined;
     if (turn === undefined) return;
 

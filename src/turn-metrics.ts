@@ -400,6 +400,11 @@ export class TurnMetricsCollector {
     return this.sessions.get(sessionId)?.turns ?? 0;
   }
 
+  /** 判断指定会话当前是否有正在进行中的轮次。 */
+  isRunning(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.active !== undefined;
+  }
+
   /** 读取指定会话最新已观测模型名。 */
   lastModel(sessionId: string): string | undefined {
     const state = this.sessions.get(sessionId);

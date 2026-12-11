@@ -260,5 +260,17 @@ describe('TurnMetricsCollector', () => {
       modifiedFiles: Array.from({ length: 10 }, (_, i) => `/repo/f${i}.ts`),
     });
     expect(manyFilesDetails).toContain('等 10 个文件');
+
+    // isRunning 随 turn/start 与 turn/end 切换
+    expect(collector.isRunning('sess-unknown')).toBe(false);
+    expect(collector.isRunning('sess-dispatch')).toBe(false);
+    collector.recordEvent('sess-dispatch', { type: 'turn/start', time: 14_000, data: { turn: 3 } });
+    expect(collector.isRunning('sess-dispatch')).toBe(true);
+    collector.recordEvent('sess-dispatch', {
+      type: 'turn/end',
+      time: 14_500,
+      data: { reason: { kind: 'completed' } },
+    });
+    expect(collector.isRunning('sess-dispatch')).toBe(false);
   });
 });

@@ -51,6 +51,7 @@ export function extractDispatchReceipt(
   rawValue: unknown,
   existingTurns = 0,
   observedModel?: string,
+  workerRunning = false,
 ): DispatchReceipt | undefined {
   if (toolName !== 'worker_create' && toolName !== 'worker_send') return undefined;
   const args = asRecord(rawArgs);
@@ -79,7 +80,12 @@ export function extractDispatchReceipt(
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(model === undefined ? {} : { model }),
     ...(agentPreset === undefined ? {} : { agentPreset }),
-    turn: toolName === 'worker_create' ? 1 : Math.max(1, existingTurns + 1),
+    turn:
+      toolName === 'worker_create'
+        ? 1
+        : workerRunning
+          ? Math.max(1, existingTurns)
+          : Math.max(1, existingTurns + 1),
     ...(restored ? { restored: true } : {}),
     ...(replyTo === undefined ? {} : { replyTo }),
   };

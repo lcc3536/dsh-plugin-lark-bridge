@@ -48,7 +48,7 @@ export function apply(ctx: Context): void {
           service,
           logger: dispatchCtx.logger,
         }),
-        buildWorkerSendTool({ service, sessionController }),
+        buildWorkerSendTool({ service, sessionController, logger: dispatchCtx.logger }),
         buildWorkerStopTool({ service, sessionController }),
         buildModelSetTool({ service, sessionController, reads }),
       ];

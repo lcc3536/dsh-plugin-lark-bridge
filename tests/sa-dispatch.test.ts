@@ -127,6 +127,7 @@ function mount(
     modelSelect,
     cancel,
     archiveSession,
+    warn: ctx.logger.warn,
     exec,
   };
 }
@@ -279,6 +280,50 @@ describe('worker_send', () => {
         steerFail.exec,
       ),
     ).rejects.toThrow('inbox-closed');
+  });
+
+  it('steer 后若 Worker 竞态切回 idle 且消息滞留 nextStep，通过 settleSteering 改投 followup 并记告警', async () => {
+    const nextStep: { id: string }[] = [];
+    const remove = vi.fn((id: string) => {
+      const idx = nextStep.findIndex((item) => item.id === id);
+      if (idx >= 0) nextStep.splice(idx, 1);
+      return idx >= 0;
+    });
+    const followup = vi.fn();
+    const steer = vi.fn((msg: { id: string }) => {
+      nextStep.push(msg);
+    });
+    const agent = {
+      status: 'idle',
+      session: { id: 'sess-worker-1', header: { cwd: '/workspace/general' } },
+      model: { select: vi.fn(), current: () => ({ provider: 'old-p', model: 'old-m' }) },
+      inbox: { nextStep, remove },
+      steer,
+      followup,
+    };
+    const host = mount();
+    host.sessionController.resolveAgent.mockResolvedValue({ agent });
+
+    const res = await tool(host.tools, 'worker_send').execute(
+      { worker_id: 'task-1', text: '补跑单测' },
+      host.exec,
+    );
+    expect(res).toMatchObject({ workerId: 'task-1', delivered: true });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(followup).toHaveBeenCalledTimes(1);
+    expect(host.warn).toHaveBeenCalledWith(expect.stringContaining('sa-dispatch:'));
+
+    // Worker 保持 running 时不触发 remove / followup
+    remove.mockClear();
+    followup.mockClear();
+    agent.status = 'running';
+    await tool(host.tools, 'worker_send').execute(
+      { worker_id: 'task-1', text: '继续执行' },
+      host.exec,
+    );
+    expect(remove).not.toHaveBeenCalled();
+    expect(followup).not.toHaveBeenCalled();
   });
 });
 

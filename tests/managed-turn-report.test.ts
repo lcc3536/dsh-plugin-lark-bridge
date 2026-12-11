@@ -103,6 +103,52 @@ describe('TurnReporter 自动上报', () => {
     expect(service.sendReport).not.toHaveBeenCalled();
   });
 
+  it('同轮内收到新的 user/message（steer 插入新 Step）时重置 reported 与旧文本，后续未调 send_report 仍触发兜底上报', async () => {
+    const { reporter, service } = makeReporter();
+    await play(reporter, 'worker', [
+      start(1),
+      toolCall(1, 'send_report'),
+      say(1, '已汇报第一段'),
+      { type: 'user/message', data: { source: { kind: 'dsh-plugin-meta-tools' } } },
+      say(1, '第二段追问的答复'),
+      end(1),
+    ]);
+    expect(service.sendReport).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'progress', text: '第二段追问的答复' },
+      'worker',
+      'turn_end',
+    );
+  });
+
+  it('同轮内 steer 重置后若后续步骤再次显式调用 send_report，则不重复触发兜底上报', async () => {
+    const { reporter, service } = makeReporter();
+    await play(reporter, 'worker', [
+      start(1),
+      toolCall(1, 'send_report'),
+      say(1, '第一段收尾'),
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+      toolCall(1, 'send_report'),
+      say(1, '第二段收尾'),
+      end(1),
+    ]);
+    expect(service.sendReport).not.toHaveBeenCalled();
+  });
+
+  it('同轮内 runtime-context 的 user/message 不重置 reported 与已有文本，且无活跃轮次或已结束时忽略 user/message', async () => {
+    const { reporter, service } = makeReporter();
+    await play(reporter, 'worker', [
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+      start(1),
+      toolCall(1, 'send_report'),
+      say(1, '第一段'),
+      { type: 'user/message', data: { source: { kind: 'runtime-context' } } },
+      say(1, '收尾一行'),
+      end(1),
+      { type: 'user/message', data: { source: { kind: 'dsh-plugin-meta-tools' } } },
+    ]);
+    expect(service.sendReport).not.toHaveBeenCalled();
+  });
+
   it('上一轮的上报不影响下一轮', async () => {
     const { reporter, service } = makeReporter();
     await play(reporter, 'worker', [start(1), toolCall(1, 'send_report'), say(1, 'a'), end(1)]);

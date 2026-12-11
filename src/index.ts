@@ -3,6 +3,7 @@
  * 装配鉴权、事件桥、会话、通知工具与浏览器路由。
  */
 
+import { SessionId } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-storage-domain';
 import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace';
 import { AuthManager, type AuthSnapshot } from './auth.ts';
@@ -24,6 +25,7 @@ import {
   type TurnEndOutcome,
 } from './reactions.ts';
 import { installReminderGuard } from './reminder.ts';
+import { RestartRecoveryScheduler, type SessionPersistenceLike } from './restart-recovery.ts';
 import { type ConnectionLike, registerRoutes, type WebServerLike } from './routes.ts';
 import { SessionManager } from './sessions.ts';
 import { StateStore } from './state.ts';
@@ -184,10 +186,37 @@ export function apply(ctx: Context, config?: unknown): void {
     },
   });
 
+  const restartRecovery = new RestartRecoveryScheduler({
+    getCli: () => cli,
+    isReady: () => auth.current.ready,
+    getDispatchSessionId: () => store.current.sessionId,
+    getPersistence: () => ctx.get('sessionPersistence') as SessionPersistenceLike | undefined,
+    isAgentRunning: (sessionId) => ctx.agents?.get(SessionId(sessionId))?.status === 'running',
+    isSessionArchived: (sessionId) => {
+      const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined;
+      return registry?.archivedSessionIds?.includes(sessionId) === true;
+    },
+    readTasks: async () => {
+      const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
+      if (service === undefined) return [];
+      const { tasks } = await service.taskLogContext();
+      return tasks;
+    },
+    markTaskFailed: async (taskId) => {
+      const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
+      await service?.updateTask({ taskId, status: 'failed' });
+    },
+    logger: ctx.logger,
+  });
+  ctx.effect(() => () => restartRecovery.dispose(), `${PLUGIN_LABEL}: restart recovery`);
+
   reconcile = async (): Promise<void> => {
     if (!auth.current.ready) bridge.stop();
     const result = await selection.resolve();
-    if (result.current) bridge.sync(auth.current);
+    if (result.current) {
+      bridge.sync(auth.current);
+      if (auth.current.ready) restartRecovery.schedule();
+    }
   };
 
   const isBridgeAgent = async (agent: Agent): Promise<boolean> => {
@@ -315,6 +344,7 @@ export function apply(ctx: Context, config?: unknown): void {
         result.value,
         workerSessionId === undefined ? 0 : metrics.turnCount(workerSessionId),
         workerSessionId === undefined ? undefined : metrics.lastModel(workerSessionId),
+        workerSessionId === undefined ? false : metrics.isRunning(workerSessionId),
       );
       if (receipt !== undefined) {
         void sendDispatchReceipt(
