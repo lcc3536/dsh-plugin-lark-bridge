@@ -523,22 +523,4 @@ describe('NotifyCard 文案', () => {
     expect(html).toContain('已完成');
     expect(html).toContain('全部通过');
   });
-
-  it('渲染原生表格（含仅 table 无正文）', () => {
-    const html = render({
-      text: '',
-      summary: '进度总览',
-      table: {
-        columns: [
-          { key: 'item', title: '项目' },
-          { key: 'count', title: '数量', type: 'number' },
-        ],
-        rows: [{ item: 'P7', count: 42 }],
-      },
-    });
-    expect(html).toContain('data-dsh-lark-notify-table=""');
-    expect(html).toContain('<th>项目</th>');
-    expect(html).toContain('<td data-type="text">P7</td>');
-    expect(html).toContain('data-type="number">42</td>');
-  });
 });

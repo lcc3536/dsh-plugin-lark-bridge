@@ -23,6 +23,16 @@ export default defineConfig({
     environment: 'node',
     // worktrees/ contains full checkouts; exclude them from test discovery.
     exclude: ['worktrees/**', 'node_modules/**'],
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.ts', 'src/**/*.tsx'],
+      thresholds: {
+        lines: 95,
+        statements: 95,
+        functions: 95,
+        branches: 95,
+      },
+    },
     projects: [
       {
         extends: true,

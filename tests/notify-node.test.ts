@@ -325,20 +325,21 @@ describe('buildNotifyNode 附件', () => {
     });
   });
 
-  it('解析 table，且仅传 table 无正文时也产出卡片', () => {
-    const table = {
-      columns: [
-        { key: 'name', title: '任务' },
-        { key: 'status', title: '状态', type: 'tag' as const },
-      ],
-      rows: [{ name: 'P6', status: '完成' }],
-    };
-    const node = buildNotifyNode(
+  it('优先从 worker_id 解析任务标识，并兼容历史 task_id', () => {
+    const withWorkerId = buildNotifyNode(
       contextOf([
-        callEvent(1, 'lark_notify', { table }),
+        callEvent(1, 'lark_notify', { text: '进展', worker_id: 'task-new' }),
         resultEvent(2, '已发送给用户（消息 om_1）'),
       ]),
     );
-    expect(node?.data).toEqual({ text: '', table });
+    expect(withWorkerId?.data).toEqual({ text: '进展', taskId: 'task-new' });
+
+    const withLegacyTaskId = buildNotifyNode(
+      contextOf([
+        callEvent(3, 'lark_notify', { text: '旧进展', task_id: 'task-old' }),
+        resultEvent(4, '已发送给用户（消息 om_2）'),
+      ]),
+    );
+    expect(withLegacyTaskId?.data).toEqual({ text: '旧进展', taskId: 'task-old' });
   });
 });

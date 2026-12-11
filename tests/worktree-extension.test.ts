@@ -5,8 +5,19 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+const BASH =
+  process.platform === 'win32'
+    ? (['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe'].find(
+        (candidate) => existsSync(candidate),
+      ) ?? 'bash')
+    : 'bash';
+
+function gitUrl(dir: string): string {
+  return process.platform === 'win32' ? pathToFileURL(dir).href : dir;
+}
 
 /** 仓库根目录（tests/ 的上一级）。 */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -38,7 +49,7 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 function script(cwd: string, name: string, ...args: string[]): RunResult {
-  return run('bash', [`.specify/extensions/worktree/scripts/bash/${name}`, ...args], cwd);
+  return run(BASH, [`.specify/extensions/worktree/scripts/bash/${name}`, ...args], cwd);
 }
 
 /** 在临时仓库把特性分支合入 main 并推送，模拟 PR 合并后的状态。 */
@@ -50,7 +61,7 @@ function mergeIntoMain(cwd: string, branch: string): void {
 /** 在临时 origin 旁再建一个克隆，模拟第二名开发者。 */
 function secondClone(base: string): string {
   const clone = path.join(base, 'dev2');
-  git(base, 'clone', '--quiet', path.join(base, 'origin.git'), clone);
+  git(base, 'clone', '--quiet', gitUrl(path.join(base, 'origin.git')), clone);
   return clone;
 }
 
@@ -84,7 +95,7 @@ describe('worktree 扩展脚本', { timeout: 30_000 }, () => {
     const origin = path.join(base, 'origin.git');
     repo = path.join(base, 'proj');
     git(base, 'init', '--quiet', '--bare', '-b', 'main', origin);
-    git(base, 'clone', '--quiet', origin, repo);
+    git(base, 'clone', '--quiet', gitUrl(origin), repo);
     git(repo, 'checkout', '--quiet', '-b', 'main');
     mkdirSync(path.join(repo, '.specify', 'extensions'), { recursive: true });
     cpSync(EXT_DIR, path.join(repo, '.specify', 'extensions', 'worktree'), { recursive: true });

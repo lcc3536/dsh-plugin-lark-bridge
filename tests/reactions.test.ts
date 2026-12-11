@@ -44,7 +44,7 @@ describe('MESSAGE_STATE_EMOJIS & transition table', () => {
       PROCESSING: 'Typing',
       DONE: 'DONE',
       DISPATCHED: 'GoGoGo',
-      NO_REPLY: 'Yes',
+      NO_REPLY: 'DONE',
       FAILED: 'CrossMark',
       CANCELLED: 'GeneralDoNotDisturb',
     });
@@ -271,7 +271,7 @@ describe('MessageReactionTracker', () => {
     await tracker.flush();
 
     expect(tracker.getState('om_3')).toBe('NO_REPLY');
-    expect(ops).toContain('add:om_3:Yes:r_3');
+    expect(ops).toContain('add:om_3:DONE:r_3');
   });
 
   it('handles FAILED and CANCELLED paths including inject error, turn error, abort, and archive', async () => {

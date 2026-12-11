@@ -65,8 +65,9 @@ describe('createSpawnSpec', () => {
 describe('createCliProcess', () => {
   it('Windows shell 调用不接收参数数组', () => {
     const spawn = vi.fn(() => ({}) as never);
-    createCliProcess(LOCAL_COMMAND, ['--version'], {}, 'win32', spawn as never);
-    expect(spawn).toHaveBeenCalledWith('lark-cli --version', { shell: true });
+    const missing = { file: 'lark-cli-missing-test-bin', args: [] as readonly string[] };
+    createCliProcess(missing, ['--version'], {}, 'win32', spawn as never);
+    expect(spawn).toHaveBeenCalledWith('lark-cli-missing-test-bin --version', { shell: true });
   });
 
   it('把 cwd 传给子进程', () => {

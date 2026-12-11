@@ -238,6 +238,7 @@ describe('worker_send', () => {
     );
     expect(host.service.updateTask).toHaveBeenCalledWith({
       taskId: 'task-1',
+      status: 'in_progress',
       addMessage: { text: '继续补充单测', messageId: 'om_2' },
     });
     expect(host.steer).toHaveBeenCalledTimes(1);
@@ -418,7 +419,8 @@ describe('SA_DISPATCH_PROMPT 全中文极简正交提示词', () => {
       expect(SA_DISPATCH_PROMPT).toContain(toolName);
     }
     expect(SA_DISPATCH_PROMPT).toContain('1 Worker = 1 Thread');
-    expect(SA_DISPATCH_PROMPT).toContain('纯 P2P 话题直通');
+    expect(SA_DISPATCH_PROMPT).toContain('全量消息经由你处理');
+    expect(SA_DISPATCH_PROMPT).toContain('严禁 worker_create 开启新 Worker');
     expect(SA_DISPATCH_PROMPT).toContain('workspaces.json');
     expect(SA_DISPATCH_PROMPT).toContain('reply_in_thread: true');
     expect(SA_DISPATCH_PROMPT).toContain('只有用户决定 Worker 何时结束');

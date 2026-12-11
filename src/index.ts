@@ -149,42 +149,29 @@ export function apply(ctx: Context, config?: unknown): void {
     reactions,
     onEvent: (event) => observability.recordBridgeEvent(event),
     lookupCard: (messageId) => cardIndex.lookup(messageId),
-    routeThreadBatch: async (request) => {
+    resolveThreadWorker: async (query) => {
       const task = await findTaskByThreadOrRoot({
-        ...(request.threadId === '' ? {} : { threadId: request.threadId }),
-        ...(request.rootId === '' ? {} : { rootId: request.rootId }),
+        ...(query.threadId === '' ? {} : { threadId: query.threadId }),
+        ...(query.rootId === '' ? {} : { rootId: query.rootId }),
       });
-      if (task === undefined) return { handled: false };
-      const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
-      if (service === undefined) {
-        throw new Error('larkSuperAgent service is unavailable; cannot route thread message');
+      if (task === undefined) return undefined;
+      if (task.archived !== true && query.threadId !== '' && task.threadId !== query.threadId) {
+        const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
+        if (service !== undefined) {
+          try {
+            await service.updateTask({ taskId: task.id, threadId: query.threadId });
+          } catch (error) {
+            ctx.logger.warn(
+              `[${PLUGIN_LABEL}] failed to backfill threadId for task ${task.id}: ${describeError(error)}`,
+            );
+          }
+        }
       }
-      if (task.archived === true) {
-        await service.restoreArchivedTask(task.id);
-        ctx.logger.info(
-          `[${PLUGIN_LABEL}] auto-restored archived task ${task.id} (session ${task.sessionId}) from thread`,
-        );
-      }
-      const combinedText = request.messages.map((item) => item.text).join('\n');
-      const firstMessageId = request.messages[0]?.id;
-      await service.updateTask({
-        taskId: task.id,
-        status: 'in_progress',
-        addMessage: {
-          text: combinedText,
-          ...(firstMessageId === undefined ? {} : { messageId: firstMessageId }),
-        },
-        ...(request.threadId !== '' && task.threadId !== request.threadId
-          ? { threadId: request.threadId }
-          : {}),
-      });
-      const delivered = await sessions.injectToSession(
-        task.sessionId,
-        combinedText,
-        request.messages.map((item) => item.id),
-        request.timing,
-      );
-      return { handled: true, sessionId: delivered.sessionId, taskId: task.id };
+      return {
+        id: task.id,
+        ...(task.title === undefined ? {} : { title: task.title }),
+        ...(task.archived === true ? { archived: true } : {}),
+      };
     },
   });
 
@@ -239,7 +226,12 @@ export function apply(ctx: Context, config?: unknown): void {
   });
   ctx.effect(() => () => unregisterTool(), `${PLUGIN_LABEL}: notify tool`);
 
-  const DISPATCH_TOOLS = new Set(['session_create', 'session_send']);
+  const DISPATCH_TOOLS = new Set([
+    'worker_create',
+    'worker_send',
+    'session_create',
+    'session_send',
+  ]);
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     const decision = await next();
     if (decision.kind === 'reject') return decision;

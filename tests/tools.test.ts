@@ -279,32 +279,6 @@ describe('sendNotification 卡片模式', () => {
     expect(JSON.parse(withStatus.calls[0]?.options.input ?? '{}').header.template).toBe('green');
   });
 
-  it('table 参数在 auto 下发送原生表格卡片，在 mode=text 下自动降级为 Markdown 管道表', async () => {
-    const table = {
-      columns: [
-        { key: 'name', title: '项' },
-        { key: 'state', title: '状态', type: 'tag' },
-      ],
-      rows: [{ name: 'P7', state: '完成' }],
-    };
-    const asCard = send({ table, summary: '验收表' }, 'ou_1');
-    await expect(asCard.result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
-    expect(asCard.calls[0]?.args).toContain('interactive');
-    const card = JSON.parse(asCard.calls[0]?.options.input ?? '{}');
-    expect(card.body.elements[0].tag).toBe('table');
-
-    const asText = send({ mode: 'text', table }, 'ou_1');
-    await expect(asText.result).resolves.toEqual({ ok: true, messageId: 'om_sent1' });
-    expect(asText.calls[0]?.args).toContain('--markdown');
-    expect(asText.calls[0]?.options.input).toContain('| 项 | 状态 |');
-
-    const invalid = send({ table: { columns: [], rows: [] } }, 'ou_1');
-    await expect(invalid.result).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'invalid-table' },
-    });
-  });
-
   it('card 模式带 reply_to 时首张卡片用回复接口', async () => {
     const { calls, result } = send('正文', 'ou_1', undefined, {
       mode: 'card',
@@ -660,7 +634,7 @@ describe('buildNotifyTool', () => {
   it('声明是含 properties 与 required 的 JSON Schema', () => {
     const { tool } = makeTool(true);
     expect(tool.name).toBe('lark_notify');
-    expect(tool.description).toContain('lark_notify');
+    expect(tool.description).toContain('私聊消息');
     const parameters = tool.parameters as {
       type?: string;
       properties?: Record<string, { type?: string; enum?: string[] }>;
@@ -676,8 +650,8 @@ describe('buildNotifyTool', () => {
     expect(parameters.properties?.['summary']).toMatchObject({ type: 'string' });
     expect(parameters.properties?.['worker_id']).toMatchObject({ type: 'string' });
     expect(parameters.properties?.['task_id']).toBeUndefined();
+    expect(parameters.properties?.['table']).toBeUndefined();
     expect(parameters.properties?.['mode']).toMatchObject({ enum: ['auto', 'text', 'card'] });
-    expect(parameters.properties?.['table']).toMatchObject({ type: 'object' });
     expect(parameters.required).toBeUndefined();
     expect(parameters).not.toHaveProperty('$schema');
     expect(Object.keys(parameters)).toEqual(['type', 'properties', 'additionalProperties']);

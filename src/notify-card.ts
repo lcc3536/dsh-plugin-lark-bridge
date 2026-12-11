@@ -3,13 +3,17 @@
  * - 支持 6 态配色与单胶囊（info / progress / done / question / error + archived）；
  * - summary 有就写、没有就不写（纯 info 且未归档时渲染无 header 极简卡片，非 info/archived 仅以状态文案作标题）；
  * - taskLabel 放卡片底部可换行灰色小字，消除移动端 subtitle 1 行截断；
- * - 正文一律按最高级标题平铺拆抽屉且默认收起，超过单卡字节上限时按块/段落边界拆成多张。
- * 导出 NOTIFY_STATUSES、NotifyStatus、isNotifyStatus、CARD_BYTE_LIMIT、CardInput、titleLine、tableToMarkdown 与 buildCards。
+ * - 正文按最高级标题平铺拆抽屉且默认收起；多章节时外层包一层默认展开的「全部内容」总折叠面板，方便看完后一键完全收起；
+ *   超过单卡字节上限时按块/段落边界拆成多张。
+ * 导出 NOTIFY_STATUSES、NotifyStatus、isNotifyStatus、CARD_BYTE_LIMIT、MASTER_PANEL_TITLE、CardInput、titleLine 与 buildCards。
  */
 import { cleanTitleLine, type MarkdownSection, sliceMarkdownForCard } from './markdown-slice.ts';
 
 /** 单张卡片 JSON 的字节上限；飞书为 30 KB，留出转义膨胀的余量。 */
 export const CARD_BYTE_LIMIT = 28_000;
+
+/** 多章节卡片外层总折叠面板的标题（默认展开，看完后可一键完全收起整条内容）。 */
+export const MASTER_PANEL_TITLE = '全部内容';
 
 /** 通知语义状态枚举。 */
 export const NOTIFY_STATUSES = ['info', 'progress', 'done', 'question', 'error'] as const;
@@ -73,47 +77,19 @@ const STATUS_THEMES: Record<NotifyStatus, StatusTheme> = {
   },
 };
 
-/** 表格列类型枚举。 */
-export const TABLE_COLUMN_TYPES = ['text', 'number', 'tag', 'markdown'] as const;
-
-/** 表格列类型。 */
-export type TableColumnType = (typeof TABLE_COLUMN_TYPES)[number];
-
-/** 表格列定义。 */
-export interface NotifyTableColumn {
-  readonly key: string;
-  readonly title: string;
-  readonly type?: TableColumnType;
-}
-
-/** 表格单元格允许的标量类型。 */
-export type NotifyTableCell = string | number | boolean;
-
-/** 结构化原生表格输入。 */
-export interface NotifyTable {
-  readonly columns: readonly NotifyTableColumn[];
-  readonly rows: readonly Readonly<Record<string, NotifyTableCell>>[];
-}
-
-/** 表格列数与行数上限。 */
-export const TABLE_MAX_COLUMNS = 8;
-export const TABLE_MAX_ROWS = 50;
-
 /** 卡片输入。 */
 export interface CardInput {
   /** 可选的一句总结，常显在顶栏标题；省略时不硬抠正文首行。 */
   readonly summary?: string;
-  /** 完整 Markdown；仅传 table 时可为空串。 */
+  /** 完整 Markdown。 */
   readonly markdown: string;
   /** 通知语义状态；缺省按 info 处理。 */
   readonly status?: NotifyStatus;
-  /** 原生结构化数据表格（挂在 body.elements 根节点）。 */
-  readonly table?: NotifyTable;
   /** 所属任务的显示名「<title> (<task id>)」；有值时写在卡片底部灰色小字行。 */
   readonly taskLabel?: string;
   /** 关联任务是否已归档；为 true 时接管为灰色终态主题并仅显示单个「已结束」胶囊。 */
   readonly taskArchived?: boolean;
-  /** 正文直接铺开、不加折叠面板；默认走按标题级别平铺折叠。 */
+  /** 正文直接铺开、不加折叠面板；默认走按标题级别平铺折叠（多章节外包一层总折叠）。 */
   readonly plain?: boolean;
 }
 
@@ -165,90 +141,24 @@ function panelOf(section: MarkdownSection): Record<string, unknown> {
   };
 }
 
-/** 表格 `tag` 列的自动语义配色。 */
-function tagColorOf(text: string): string {
-  if (/完成|通过|成功|正常|已解决|\b(done|pass|passed|ok|success)\b/i.test(text)) return 'green';
-  if (/进行中|运行中|处理中|进展|\b(running|progress|active|in_progress)\b/i.test(text)) {
-    return 'blue';
-  }
-  if (/待确认|等待|警告|阻塞|\b(pending|warn|warning|question|waiting)\b/i.test(text)) {
-    return 'orange';
-  }
-  if (/失败|异常|错误|报错|超时|\b(error|fail|failed|timeout|broken)\b/i.test(text)) return 'red';
-  return 'neutral';
-}
-
-/** 将表格列类型映射到飞书 Card 2.0 `data_type`。 */
-function tableDataTypeOf(type: TableColumnType | undefined): string {
-  switch (type) {
-    case 'number':
-      return 'number';
-    case 'tag':
-      return 'options';
-    case 'markdown':
-      return 'lark_md';
-    default:
-      return 'text';
-  }
-}
-
-/** 构造 Card 2.0 原生 `table` 元素（严格用于 body.elements 根节点）。 */
-function tableBlockOf(table: NotifyTable): Record<string, unknown> {
-  const columns = table.columns.map((col) => ({
-    name: col.key,
-    display_name: col.title,
-    data_type: tableDataTypeOf(col.type),
-    width: 'auto',
-    horizontal_align: col.type === 'number' ? 'right' : 'left',
-  }));
-  const rows = table.rows.map((row) => {
-    const out: Record<string, unknown> = {};
-    for (const col of table.columns) {
-      const raw = row[col.key];
-      if (raw === undefined) {
-        out[col.key] = col.type === 'tag' ? [] : '';
-      } else if (col.type === 'tag') {
-        const label = String(raw);
-        out[col.key] = [{ text: label, color: tagColorOf(label) }];
-      } else if (col.type === 'number' && typeof raw === 'number') {
-        out[col.key] = raw;
-      } else {
-        out[col.key] = String(raw);
-      }
-    }
-    return out;
-  });
+/** 构造多章节外层总折叠面板（默认展开、无外框，方便看完后一键完全收起整条内容）。 */
+function masterPanelOf(children: readonly Record<string, unknown>[]): Record<string, unknown> {
   return {
-    tag: 'table',
-    page_size: 10,
-    row_height: 'low',
-    header_style: {
-      text_align: 'left',
-      text_size: 'normal',
-      background_style: 'grey',
-      bold: true,
-      lines: 1,
-    },
-    columns,
-    rows,
+    tag: 'collapsible_panel',
+    expanded: true,
+    padding: '4px 0px 0px 0px',
+    vertical_spacing: '8px',
+    header: { title: { tag: 'plain_text', content: MASTER_PANEL_TITLE } },
+    elements: [...children],
   };
 }
 
-/** 将结构化表格降级为标准 Markdown 管道表（供显式 `mode: 'text'` 使用）。 */
-export function tableToMarkdown(table: NotifyTable): string {
-  const escapeCell = (value: NotifyTableCell | undefined): string =>
-    value === undefined ? '' : String(value).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
-  const header = `| ${table.columns.map((col) => escapeCell(col.title)).join(' | ')} |`;
-  const divider = `| ${table.columns.map(() => '---').join(' | ')} |`;
-  const body = table.rows.map(
-    (row) => `| ${table.columns.map((col) => escapeCell(row[col.key])).join(' | ')} |`,
-  );
-  return [header, divider, ...body].join('\n');
-}
-
-/** 卡片级布局与元信息选项。 */
-interface CardLayoutOptions {
-  readonly wide?: boolean;
+/** 仅在多章节折叠卡片模式且单页含 2 个及以上子抽屉时，外包一层总折叠面板。 */
+function wrapPageElements(
+  pageElements: readonly Record<string, unknown>[],
+  wrapMultiple: boolean,
+): readonly Record<string, unknown>[] {
+  return wrapMultiple && pageElements.length >= 2 ? [masterPanelOf(pageElements)] : pageElements;
 }
 
 /** 生成一张完整 Card 2.0 对象；`headerTitle` 为 undefined 时渲染无 `header` 极简卡片。 */
@@ -257,7 +167,6 @@ function cardWithElements(
   taskLabel: string | undefined,
   theme: StatusTheme,
   elements: readonly Record<string, unknown>[],
-  options: CardLayoutOptions = {},
 ): Record<string, unknown> {
   const tags: Array<Record<string, unknown>> = [];
   if (theme.tagText !== undefined) {
@@ -273,7 +182,7 @@ function cardWithElements(
     schema: '2.0',
     config: {
       update_multi: true,
-      width_mode: options.wide === true ? 'fill' : 'default',
+      width_mode: 'default',
       summary: { content: previewSummaryOf(headerTitle, taskLabel, theme) },
     },
     ...(headerTitle === undefined
@@ -365,7 +274,7 @@ function pack(markdown: string, budget: number): string[] {
   return chunks.length === 0 ? [''] : chunks;
 }
 
-/** 把超预算的单个大块（直出/折叠段/表格）拆成若干不超预算的小块。 */
+/** 把超预算的单个大块（直出/折叠段）拆成若干不超预算的小块。 */
 function splitOversizedElement(
   element: Record<string, unknown>,
   shellBytes: number,
@@ -386,23 +295,6 @@ function splitOversizedElement(
     const budget = Math.max(1000, CARD_BYTE_LIMIT - shellBytes - overhead);
     return pack(inner, budget).map((chunk) => panelOf({ title, content: chunk, expanded }));
   }
-  if (tag === 'table' && Array.isArray(element.rows)) {
-    const rows = element.rows as Record<string, unknown>[];
-    const chunks: Record<string, unknown>[] = [];
-    let current: Record<string, unknown>[] = [];
-    for (const row of rows) {
-      const candidate = [...current, row];
-      const probe = { ...element, rows: candidate };
-      if (current.length > 0 && shellBytes + jsonBytes(probe) > CARD_BYTE_LIMIT) {
-        chunks.push({ ...element, rows: current });
-        current = [row];
-      } else {
-        current = candidate;
-      }
-    }
-    if (current.length > 0) chunks.push({ ...element, rows: current });
-    return chunks.length > 0 ? chunks : [element];
-  }
   return [element];
 }
 
@@ -412,14 +304,21 @@ function paginateElements(
   taskLabel: string | undefined,
   theme: StatusTheme,
   elements: readonly Record<string, unknown>[],
-  options: CardLayoutOptions,
+  wrapMultiple: boolean,
 ): Record<string, unknown>[] {
   // 优先尝试单张卡片直接装下（绝大多数正常通知走此快路径）。
-  const single = cardWithElements(headerTitle, taskLabel, theme, elements, options);
+  const single = cardWithElements(
+    headerTitle,
+    taskLabel,
+    theme,
+    wrapPageElements(elements, wrapMultiple),
+  );
   if (jsonBytes(single) <= CARD_BYTE_LIMIT) return [single];
 
   const numberedTitle = headerTitle === undefined ? undefined : `${headerTitle}（999/999）`;
-  const shellBytes = jsonBytes(cardWithElements(numberedTitle, taskLabel, theme, [], options));
+  const shellBytes = jsonBytes(
+    cardWithElements(numberedTitle, taskLabel, theme, wrapMultiple ? [masterPanelOf([])] : []),
+  );
   const normalized = elements.flatMap((element) =>
     shellBytes + jsonBytes(element) <= CARD_BYTE_LIMIT
       ? [element]
@@ -432,8 +331,14 @@ function paginateElements(
     const candidate = [...current, element];
     if (
       current.length > 0 &&
-      jsonBytes(cardWithElements(numberedTitle, taskLabel, theme, candidate, options)) >
-        CARD_BYTE_LIMIT
+      jsonBytes(
+        cardWithElements(
+          numberedTitle,
+          taskLabel,
+          theme,
+          wrapPageElements(candidate, wrapMultiple),
+        ),
+      ) > CARD_BYTE_LIMIT
     ) {
       pages.push(current);
       current = [element];
@@ -452,15 +357,14 @@ function paginateElements(
           : `${headerTitle}（${index + 1}/${pages.length}）`,
       taskLabel,
       theme,
-      pageElements,
-      options,
+      wrapPageElements(pageElements, wrapMultiple),
     ),
   );
 }
 
 /**
  * 生成通知卡片；内容超过单张上限时在块/段落边界拆成多张，有标题时附序号。
- * @param input - 可选总结句、完整 Markdown、可选语义状态、表格与任务信息。
+ * @param input - 可选总结句、完整 Markdown、可选语义状态与任务信息。
  * @returns 按发送顺序排列的卡片对象，每张编码后不超过 CARD_BYTE_LIMIT。
  */
 export function buildCards(input: CardInput): Record<string, unknown>[] {
@@ -485,28 +389,15 @@ export function buildCards(input: CardInput): Record<string, unknown>[] {
   const headerTitle: string | undefined = cleanedSummary !== '' ? cleanedSummary : theme.tagText;
 
   const plain = input.plain === true;
-  const layout: CardLayoutOptions = {
-    ...(input.table !== undefined && input.table.columns.length >= 4 ? { wide: true } : {}),
-  };
 
   // plain 模式（超长文本兜底）：正文按段落原样铺开，不做折叠切片。
   if (plain) {
-    const elements: Record<string, unknown>[] = [];
-    if (input.table !== undefined) {
-      elements.push(tableBlockOf(input.table));
-    }
-    if (input.markdown !== '' || elements.length === 0) {
-      elements.push({ tag: 'markdown', content: input.markdown });
-    }
-    return paginateElements(headerTitle, input.taskLabel, theme, elements, layout);
+    const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: input.markdown }];
+    return paginateElements(headerTitle, input.taskLabel, theme, elements, false);
   }
 
-  // 极简卡片模式：可选原生 table → 正文一律按最高级标题平铺拆抽屉且默认收起。
+  // 极简卡片模式：正文按最高级标题平铺拆抽屉且默认收起；≥2 节时外包一层默认展开的「全部内容」总折叠面板。
   const elements: Record<string, unknown>[] = [];
-  if (input.table !== undefined) {
-    elements.push(tableBlockOf(input.table));
-  }
-
   if (input.markdown.trim() !== '') {
     const sliced = sliceMarkdownForCard(input.markdown);
     for (const section of sliced.sections) {
@@ -518,5 +409,5 @@ export function buildCards(input: CardInput): Record<string, unknown>[] {
     elements.push({ tag: 'markdown', content: '' });
   }
 
-  return paginateElements(headerTitle, input.taskLabel, theme, elements, layout);
+  return paginateElements(headerTitle, input.taskLabel, theme, elements, true);
 }

@@ -133,9 +133,8 @@ export function NotifyCard({
   taskStatus,
   t,
 }: NotifyCardProps) {
-  const { text, summary, status, table, attachments, taskId, taskTitle, sessionId } = node.data;
+  const { text, summary, status, attachments, taskId, taskTitle, sessionId } = node.data;
   const statusBadge = status !== undefined && status !== 'info' ? STATUS_BADGES[status] : undefined;
-  const hasTable = table !== undefined && table.columns.length > 0;
   const hasText = text.trim() !== '';
   const attachmentPaths = attachments ?? [];
   const [expanded, setExpanded] = useState(true);
@@ -278,36 +277,9 @@ export function NotifyCard({
           </div>
         )}
       </div>
-      {expanded && (hasTable || hasText) ? (
+      {expanded && hasText ? (
         <div className="dsh-lark-notify-body" data-text-interaction-source="">
-          {hasTable ? (
-            <div className="dsh-lark-notify-table-wrap" data-dsh-lark-notify-table="">
-              <table className="dsh-lark-notify-table">
-                <thead>
-                  <tr>
-                    {table.columns.map((col) => (
-                      <th key={col.key}>{col.title}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {table.rows.map((row) => (
-                    <tr key={table.columns.map((col) => String(row[col.key] ?? '')).join('\u001f')}>
-                      {table.columns.map((col) => {
-                        const cell = row[col.key];
-                        return (
-                          <td key={col.key} data-type={col.type ?? 'text'}>
-                            {cell === undefined ? '' : String(cell)}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : null}
-          {hasText ? <MarkdownText text={text} labels={labels} variant="compact" /> : null}
+          <MarkdownText text={text} labels={labels} variant="compact" />
         </div>
       ) : null}
       {attachmentPaths.length === 0 ? null : (

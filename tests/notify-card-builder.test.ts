@@ -1,7 +1,7 @@
 // 卡片构造测试：极简 6 态顶栏、无 summary 规则、底部 taskLabel、统一折叠抽屉、体积上限与分卡序号。
 import { describe, expect, it } from 'vitest';
 
-import { buildCards, CARD_BYTE_LIMIT, tableToMarkdown, titleLine } from '../src/notify-card.ts';
+import { buildCards, CARD_BYTE_LIMIT, MASTER_PANEL_TITLE, titleLine } from '../src/notify-card.ts';
 
 const bytes = (card: unknown) => Buffer.byteLength(JSON.stringify(card), 'utf8');
 
@@ -146,7 +146,7 @@ describe('buildCards', () => {
     expect((without.body as { elements: Array<Record<string, unknown>> }).elements).toHaveLength(1);
   });
 
-  it('多章节正文按最高级标题平铺拆成全部默认收起的抽屉，taskLabel 位于最底部', () => {
+  it('多章节正文按最高级标题平铺拆成默认收起的抽屉，外层包一层默认展开的总折叠面板，taskLabel 位于最底部', () => {
     const card = firstCard(
       buildCards({
         summary: '优化完成',
@@ -156,91 +156,45 @@ describe('buildCards', () => {
       }),
     );
     const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
-    expect(elements).toHaveLength(4);
+    expect(elements).toHaveLength(2);
     expect(elements[0]).toMatchObject({
+      tag: 'collapsible_panel',
+      expanded: true,
+      header: { title: { content: MASTER_PANEL_TITLE } },
+    });
+    const inner = (elements[0] as { elements: Array<Record<string, unknown>> }).elements;
+    expect(inner).toHaveLength(3);
+    expect(inner[0]).toMatchObject({
       tag: 'collapsible_panel',
       expanded: false,
       header: { title: { content: '概述' } },
     });
-    expect(elements[1]).toMatchObject({
+    expect(inner[1]).toMatchObject({
       tag: 'collapsible_panel',
       expanded: false,
       header: { title: { content: '改动文件' } },
     });
-    expect(elements[2]).toMatchObject({
+    expect(inner[2]).toMatchObject({
       tag: 'collapsible_panel',
       expanded: false,
       header: { title: { content: '测试结果' } },
     });
-    expect(elements[3]).toEqual({
+    expect(elements[1]).toEqual({
       tag: 'markdown',
       content: "<font color='grey'>重构 (task-1)</font>",
       text_size: 'notation',
     });
   });
 
-  it('table 挂在 body 根节点、支持 tag 自动配色、≥4 列自动宽屏且超 28KB 按行拆卡', () => {
-    const wideTable = {
-      columns: [
-        { key: 'id', title: '编号' },
-        { key: 'name', title: '模块' },
-        { key: 'count', title: '数量', type: 'number' as const },
-        { key: 'state', title: '状态', type: 'tag' as const },
-      ],
-      rows: [
-        { id: '1', name: 'P6', count: 3, state: '完成' },
-        { id: '2', name: 'P4', count: 5, state: '失败' },
-      ],
-    };
-    const card = firstCard(buildCards({ summary: '总览', markdown: '', table: wideTable }));
-    expect((card.config as { width_mode?: string }).width_mode).toBe('fill');
+  it('单章节正文不套冗余外层总折叠，保持单个默认收起抽屉', () => {
+    const card = firstCard(buildCards({ summary: '简报', markdown: '只有一段正文，没有标题' }));
     const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+    expect(elements).toHaveLength(1);
     expect(elements[0]).toMatchObject({
-      tag: 'table',
-      page_size: 10,
-      rows: [
-        { id: '1', name: 'P6', count: 3, state: [{ text: '完成', color: 'green' }] },
-        { id: '2', name: 'P4', count: 5, state: [{ text: '失败', color: 'red' }] },
-      ],
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { content: '查看详情' } },
     });
-
-    const bigRows = Array.from({ length: 40 }, (_, i) => ({
-      id: String(i),
-      detail: '长单元格内容'.repeat(120),
-    }));
-    const cards = buildCards({
-      summary: '超大表',
-      markdown: '',
-      table: {
-        columns: [
-          { key: 'id', title: 'ID' },
-          { key: 'detail', title: '详情' },
-        ],
-        rows: bigRows,
-      },
-    });
-    expect(cards.length).toBeGreaterThan(1);
-    for (const c of cards) {
-      expect(Buffer.byteLength(JSON.stringify(c), 'utf8')).toBeLessThanOrEqual(CARD_BYTE_LIMIT);
-    }
-    const totalRows = cards.reduce(
-      (sum, c) =>
-        sum +
-        ((c.body as { elements: Array<{ rows?: unknown[] }> }).elements[0]?.rows?.length ?? 0),
-      0,
-    );
-    expect(totalRows).toBe(40);
-  });
-
-  it('tableToMarkdown 生成标准 Markdown 管道表并转义管道符与换行', () => {
-    const md = tableToMarkdown({
-      columns: [
-        { key: 'k', title: '列A' },
-        { key: 'v', title: '列B' },
-      ],
-      rows: [{ k: 'a|b', v: '行1\n行2' }],
-    });
-    expect(md).toBe('| 列A | 列B |\n| --- | --- |\n| a\\|b | 行1 行2 |');
   });
 
   it('总结压成单行并限长', () => {

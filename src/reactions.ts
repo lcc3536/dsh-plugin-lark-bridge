@@ -26,7 +26,7 @@ export const MESSAGE_STATE_EMOJIS: Readonly<Record<MessageState, string>> = {
   PROCESSING: 'Typing',
   DONE: 'DONE',
   DISPATCHED: 'GoGoGo',
-  NO_REPLY: 'Yes',
+  NO_REPLY: 'DONE',
   FAILED: 'CrossMark',
   CANCELLED: 'GeneralDoNotDisturb',
 };

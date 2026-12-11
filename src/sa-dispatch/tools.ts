@@ -183,9 +183,13 @@ export function buildWorkerSendTool(deps: {
   return defineTool({
     name: 'worker_send',
     description:
-      '一步将用户补充指令或回复写入台账并投递给指定活跃 Worker 会话。运行中的 Worker 会在最近一步接收，空闲 Worker 会立即启动新轮次。',
+      '一步将用户补充指令或回复写入台账并投递给指定 Worker 会话（若 Worker 已归档则自动恢复）。运行中的 Worker 会在最近一步接收，空闲 Worker 会立即启动新轮次。',
     parameters: {
-      worker_id: { type: 'string', required: true, description: '活跃 Worker 的 id。' },
+      worker_id: {
+        type: 'string',
+        required: true,
+        description: '目标 Worker 的 id（含已归档，将自动恢复）。',
+      },
       text: { type: 'string', required: true, description: '发给该 Worker 的指令或回复正文。' },
       message_id: { type: 'string', description: '可选：来源飞书消息 message_id。' },
     },
@@ -199,7 +203,17 @@ export function buildWorkerSendTool(deps: {
       const text = textOf(args.text);
       if (text === '') throw new ToolArgsError(['text must not be empty']);
       const messageId = textOf(args.message_id);
-      const task = await requireActiveWorker(service, workerId);
+      let task = await findActiveWorker(service, workerId);
+      let restored = false;
+      if (task === undefined) {
+        try {
+          await service.restoreArchivedTask(workerId);
+          restored = true;
+        } catch {
+          throw new Error(`worker ${workerId} not found`);
+        }
+        task = await requireActiveWorker(service, workerId);
+      }
       let agent: Agent;
       try {
         agent = await resolveWorkerAgent(sessionController, task.sessionId, exec.signal);
@@ -210,6 +224,7 @@ export function buildWorkerSendTool(deps: {
       }
       await service.updateTask({
         taskId: workerId,
+        status: 'in_progress',
         addMessage: {
           text,
           ...(messageId === '' ? {} : { messageId }),
@@ -227,7 +242,12 @@ export function buildWorkerSendTool(deps: {
           `Could not deliver message to worker '${workerId}' (session '${task.sessionId}'): ${messageOf(error)}`,
         );
       }
-      return { workerId, sessionId: task.sessionId, delivered: true };
+      return {
+        workerId,
+        sessionId: task.sessionId,
+        delivered: true,
+        ...(restored ? { restored: true } : {}),
+      };
     },
   });
 }

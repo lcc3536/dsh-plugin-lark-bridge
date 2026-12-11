@@ -13,20 +13,7 @@ import {
   NOTIFY_TOOL_NAME,
 } from './constants.ts';
 import { BridgeError } from './errors.ts';
-import {
-  buildCards,
-  isNotifyStatus,
-  NOTIFY_STATUSES,
-  type NotifyStatus,
-  type NotifyTable,
-  type NotifyTableCell,
-  type NotifyTableColumn,
-  TABLE_COLUMN_TYPES,
-  TABLE_MAX_COLUMNS,
-  TABLE_MAX_ROWS,
-  type TableColumnType,
-  tableToMarkdown,
-} from './notify-card.ts';
+import { buildCards, isNotifyStatus, NOTIFY_STATUSES, type NotifyStatus } from './notify-card.ts';
 import type { ResolvedTask } from './notify-tasks.ts';
 import type { Agent, ToolDefinition, ToolRunContext } from './types.ts';
 import { describeError } from './utils.ts';
@@ -81,71 +68,40 @@ export interface NotifyToolDeps extends NotifyDeps {
   readonly onDelivered?: (sessionId: string) => void;
 }
 
-/** 表格参数的 zod schema。 */
-const NOTIFY_TABLE_SCHEMA = z.object({
-  columns: z
-    .array(
-      z.object({
-        key: z.string().describe('列字段键'),
-        title: z.string().describe('表头显示名'),
-        type: z
-          .enum(TABLE_COLUMN_TYPES)
-          .describe('列类型：text（默认）/ number / tag（自动彩色标签）/ markdown')
-          .optional(),
-      }),
-    )
-    .describe(`列定义，1–${TABLE_MAX_COLUMNS} 列`),
-  rows: z
-    .array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])))
-    .describe(`数据行，最多 ${TABLE_MAX_ROWS} 行`),
-});
-
-/** 参数 schema：`text`、`table`、`attachments` 至少提供一个，其余可选。 */
+/** 参数 schema：`text` 与 `attachments` 至少提供一个，其余可选。 */
 export const NOTIFY_ARGS_SCHEMA = z.object({
-  text: z
-    .string()
-    .describe(
-      '要发送给用户的 Markdown 正文；mode 默认 auto 时自动按长度/结构选气泡或卡片；带 table 或 attachments 时可省略',
-    )
-    .optional(),
+  text: z.string().describe('发给用户的 Markdown 正文；仅发 attachments 时可省略').optional(),
   attachments: z
     .array(z.string())
     .describe(
-      '要发送的本地文件路径，最多 10 个；先按会话工作目录解析，再按完整路径解析。图片按图片消息发出，其余按文件消息发出',
+      '本地文件路径数组，最多 10 个（先按会话工作目录再按绝对路径解析；图片按图片消息发，其余按文件发）',
     )
     .optional(),
-  reply_to: z.string().describe('要回复的用户消息 message_id；省略时直接发送').optional(),
+  reply_to: z.string().describe('精确回复某条用户消息的 message_id；省略时直接发送').optional(),
   reply_in_thread: z
     .boolean()
     .describe(
-      '是否在目标消息下以私聊话题（Thread）形式回复；带 worker_id 时默认自动回复到该 Worker 的根消息 Thread',
+      '是否在目标消息下以私聊话题（Thread）回复；带 worker_id 时默认自动回复到该 Worker 的 Thread',
     )
     .optional(),
   mode: z
     .enum(['auto', 'text', 'card'])
-    .describe(
-      'auto（默认）由插件按内容形态自动路由：短文本发气泡，中长文/含代码块或表格/带状态或 summary/table 自动升格卡片；text 强制普通消息；card 强制卡片',
-    )
+    .describe('auto（默认，按长度/结构自动选气泡或卡片）；text 强制普通消息；card 强制卡片')
     .optional(),
   summary: z
     .string()
-    .describe(
-      '卡片顶部标题（一句话总结）；有就写、没有就不写，省略时不从正文硬抠标题（纯 info 渲染无顶栏极简卡，非 info/已结束仅显示状态标题）',
-    )
+    .describe('可选短标题（建议 ≤20 字），仅需要醒目卡片标题时传入，日常短回复省略')
     .optional(),
   status: z
     .enum(NOTIFY_STATUSES)
     .describe(
-      '通知语义状态：info（常规）/ progress（进展）/ done（已完成）/ question（待确认）/ error（异常或阻塞）；非 info 状态自动走卡片并映射顶栏颜色、图标、状态胶囊与会话列表预览',
+      '语义状态：info（常规）/ progress（进展）/ done（完成）/ question（待确认）/ error（异常）；仅正式里程碑、拍板或异常时使用，日常短回复省略',
     )
     .optional(),
-  table: NOTIFY_TABLE_SCHEMA.describe(
-    '原生结构化数据表格（适合多任务总览、方案对比、多文件结果清单）；卡片模式渲染为飞书原生 table（≥4 列自动宽屏），mode=text 时降级为 Markdown 表格',
-  ).optional(),
   worker_id: z
     .string()
     .describe(
-      '关联的 Worker id（含已归档 Worker）；插件自动在其根消息 Thread 内发送并补写「名称 (id)」（气泡在开头，卡片在底部），text 里不要重复',
+      '关联的 Worker id（含已归档）；插件自动在该 Worker 的 Thread 内发送并补写名称，text 中勿重复',
     )
     .optional(),
 });
@@ -199,92 +155,16 @@ const FENCED_CODE_RE = /^ {0,3}(`{3,}|~{3,})/m;
 /** Markdown 表格分隔行（例如 `| --- | :---: |`）。 */
 const MARKDOWN_TABLE_RE = /^\|?[\s:-]+\|[\s|:-]+$/m;
 
-/** 校验并解析可选 `table` 参数。 */
-function parseTable(raw: unknown): { value?: NotifyTable; error?: NotifyResult } {
-  if (raw === undefined) return {};
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return { error: failure('invalid-table', 'table 必须是包含 columns 和 rows 的对象') };
-  }
-  const record = raw as Record<string, unknown>;
-  const rawColumns = record['columns'];
-  const rawRows = record['rows'];
-  if (
-    !Array.isArray(rawColumns) ||
-    rawColumns.length === 0 ||
-    rawColumns.length > TABLE_MAX_COLUMNS
-  ) {
-    return {
-      error: failure('invalid-table', `table.columns 必须是 1–${TABLE_MAX_COLUMNS} 个列定义数组`),
-    };
-  }
-  if (!Array.isArray(rawRows) || rawRows.length > TABLE_MAX_ROWS) {
-    return {
-      error: failure('invalid-table', `table.rows 必须是数组且不超过 ${TABLE_MAX_ROWS} 行`),
-    };
-  }
-  const columns: NotifyTableColumn[] = [];
-  const seenKeys = new Set<string>();
-  for (const item of rawColumns) {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      return { error: failure('invalid-table', 'table.columns 每项必须是对象') };
-    }
-    const col = item as Record<string, unknown>;
-    const key = typeof col['key'] === 'string' ? col['key'].trim() : '';
-    const title = typeof col['title'] === 'string' ? col['title'].trim() : '';
-    if (key === '' || title === '') {
-      return { error: failure('invalid-table', 'table.columns 每项必须提供非空 key 与 title') };
-    }
-    if (seenKeys.has(key)) {
-      return { error: failure('invalid-table', `table.columns 存在重复的列 key：${key}`) };
-    }
-    seenKeys.add(key);
-    const rawType = col['type'];
-    if (
-      rawType !== undefined &&
-      (typeof rawType !== 'string' || !(TABLE_COLUMN_TYPES as readonly string[]).includes(rawType))
-    ) {
-      return {
-        error: failure(
-          'invalid-table',
-          `table.columns[].type 只能是 ${TABLE_COLUMN_TYPES.join(' / ')}`,
-        ),
-      };
-    }
-    columns.push({
-      key,
-      title,
-      ...(rawType === undefined ? {} : { type: rawType as TableColumnType }),
-    });
-  }
-  const rows: Record<string, NotifyTableCell>[] = [];
-  for (const item of rawRows) {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      return { error: failure('invalid-table', 'table.rows 每项必须是键值对象') };
-    }
-    const row: Record<string, NotifyTableCell> = {};
-    for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
-      if (v === undefined || v === null) continue;
-      if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
-        return { error: failure('invalid-table', 'table.rows 单元格只允许字符串、数字或布尔值') };
-      }
-      row[k] = v;
-    }
-    rows.push(row);
-  }
-  return { value: { columns, rows } };
-}
-
 /** 确定性载体路由：决定发普通气泡（text）还是 Card 2.0（card）。 */
 export function resolveCarrier(input: {
   readonly mode?: 'auto' | 'text' | 'card';
   readonly text: string;
   readonly summary?: string;
   readonly status?: NotifyStatus;
-  readonly table?: NotifyTable;
 }): 'text' | 'card' {
   if (input.mode === 'card') return 'card';
   if (input.mode === 'text') return 'text';
-  if (input.table !== undefined || input.summary !== undefined) {
+  if (input.summary !== undefined) {
     return 'card';
   }
   if (input.status !== undefined && input.status !== 'info') return 'card';
@@ -313,17 +193,14 @@ function outgoingOf(
   taskLabel: string | undefined,
   taskArchived: boolean | undefined,
   status: NotifyStatus | undefined,
-  table: NotifyTable | undefined,
 ): Outgoing[] {
   const hasText = text.trim() !== '';
-  const hasTable = table !== undefined;
-  if (!hasText && !hasTable) return [];
+  if (!hasText) return [];
   const cardOf = (title: string | undefined, plain: boolean): Outgoing[] =>
     buildCards({
       ...(title === undefined ? {} : { summary: title }),
       markdown: text,
       ...(status === undefined ? {} : { status }),
-      ...(hasTable ? { table } : {}),
       ...(taskLabel === undefined ? {} : { taskLabel }),
       ...(taskArchived === true ? { taskArchived: true } : {}),
       ...(plain ? { plain: true } : {}),
@@ -335,11 +212,7 @@ function outgoingOf(
   if (mode === 'card') {
     return cardOf(summary, false);
   }
-  const parts: string[] = [];
-  if (hasTable) parts.push(tableToMarkdown(table));
-  if (hasText) parts.push(text);
-  const combined = parts.join('\n\n');
-  const full = taskLabel === undefined ? combined : `${taskLabel}\n\n${combined}`;
+  const full = taskLabel === undefined ? text : `${taskLabel}\n\n${text}`;
   if (full.length > MAX_MESSAGE_CHARS) return cardOf(summary, true);
   return [{ type: 'post', body: full }];
 }
@@ -390,11 +263,8 @@ export async function sendNotification(
     return failure('invalid-attachments', 'attachments 必须是路径字符串数组');
   }
   const attachmentPaths = (rawAttachments ?? []) as string[];
-  const tableArg = parseTable(record['table']);
-  if (tableArg.error !== undefined) return tableArg.error;
-  const table = tableArg.value;
-  if (text.trim() === '' && table === undefined && attachmentPaths.length === 0) {
-    return failure('invalid-args', 'text、table 与 attachments 至少要给出一个');
+  if (text.trim() === '' && attachmentPaths.length === 0) {
+    return failure('invalid-args', 'text 与 attachments 至少要给出一个');
   }
   const reply = readOptionalText(record, 'reply_to', 'invalid-reply-to');
   if (reply.error !== undefined) return reply.error;
@@ -418,7 +288,6 @@ export async function sendNotification(
     text,
     ...(summary.value === undefined ? {} : { summary: summary.value }),
     ...(status === undefined ? {} : { status }),
-    ...(table === undefined ? {} : { table }),
   });
   const workerArg = readOptionalText(record, 'worker_id', 'invalid-worker-id');
   if (workerArg.error !== undefined) return workerArg.error;
@@ -451,7 +320,6 @@ export async function sendNotification(
       task === undefined ? undefined : `${task.title} (${task.id})`,
       task?.archived,
       status,
-      table,
     ),
     ...attachments.map(
       (attachment): Outgoing => ({
@@ -589,7 +457,7 @@ export function buildNotifyTool(deps: NotifyToolDeps): ToolDefinition {
   return {
     name: NOTIFY_TOOL_NAME,
     description:
-      'lark_notify：以飞书机器人身份给已绑定的用户发送消息。只发往用户与机器人的私聊，不接受其他接收目标。可选 reply_to 精确回复某条用户消息、reply_in_thread 开启私聊话题（Thread）回复；带 worker_id 时插件自动在该 Worker 根消息 Thread 内发送正文与全部附件，并补写名称（气泡在开头、卡片在底部）；mode 默认 auto，由插件按内容形态自动路由（短文发气泡，中长文/含代码块或表格/带状态或 summary/table 自动升格卡片）；卡片支持 6 态主题色与单胶囊、可选一句话 summary（省略时不硬抠正文）、table 原生数据表格（≥4 列自动宽屏）以及正文按最高级标题平铺折叠（全部默认收起）；attachments 按顺序逐个发送本地文件，最多 10 个。成功返回第一条消息标识与已发附件条数。',
+      '以飞书机器人身份给已绑定用户发送私聊消息（支持 Markdown 正文、本地附件、精确回复/Thread 回复及按 worker_id 路由到对应 Worker Thread）。mode 默认 auto，自动选择气泡或卡片，返回首条消息 id 与已发附件数。',
     parameters: parametersOf(NOTIFY_ARGS_SCHEMA),
     output: {
       schema: {

@@ -8,11 +8,10 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AuthSnapshot } from '../src/auth.ts';
 import {
   acceptEvent,
+  type BoundWorkerInfo,
   EventBridge,
   type FeishuEvent,
   formatLarkMessage,
-  type ThreadRouteRequest,
-  type ThreadRouteResult,
 } from '../src/bridge.ts';
 import { StateStore } from '../src/state.ts';
 
@@ -87,7 +86,10 @@ async function bridge(
     injectImpl?: () => Promise<{ sessionId: string; created: boolean }>;
     json?: () => Promise<unknown>;
     windowMs?: number;
-    routeThreadBatch?: (request: ThreadRouteRequest) => Promise<ThreadRouteResult>;
+    resolveThreadWorker?: (query: {
+      readonly threadId: string;
+      readonly rootId: string;
+    }) => Promise<BoundWorkerInfo | undefined>;
   } = {},
 ) {
   const dir = await mkdtemp(path.join(tmpdir(), 'lark-bridge-events-'));
@@ -103,9 +105,9 @@ async function bridge(
     sessions: { inject } as never,
     logger,
     messageWindowMs: options.windowMs ?? WINDOW_MS,
-    ...(options.routeThreadBatch === undefined
+    ...(options.resolveThreadWorker === undefined
       ? {}
-      : { routeThreadBatch: options.routeThreadBatch }),
+      : { resolveThreadWorker: options.resolveThreadWorker }),
   });
   return { instance, inject, logger, store, json };
 }
@@ -258,6 +260,22 @@ describe('formatLarkMessage', () => {
       /^<lark-message message_id="om_reply" thread_id="omt_1" root_id="om_root" reply_to="om_root" time="/,
     );
   });
+
+  it('外层普通引用回复（无 thread_id）不输出 root_id，避免误绑到引用链起点', () => {
+    const text = formatLarkMessage(
+      event({
+        message_id: 'om_quote_reply',
+        root_id: 'om_first_msg',
+        reply_to: 'om_second_msg',
+        content: '深度思考一下怎么改',
+      }),
+    );
+    expect(text).not.toContain('root_id=');
+    expect(text).not.toContain('thread_id=');
+    expect(text).toMatch(
+      /^<lark-message message_id="om_quote_reply" reply_to="om_second_msg" time="/,
+    );
+  });
 });
 
 describe('EventBridge.handleEvent', () => {
@@ -280,17 +298,17 @@ describe('EventBridge.handleEvent', () => {
     expect(text).toContain('\n<lark-message ');
   });
 
-  it('Thread 内命中已绑定任务时直达 routeThreadBatch，完全绕过 SA inject，且跳过根消息引用拉取', async () => {
-    const routeThreadBatch = vi.fn(
-      async (): Promise<ThreadRouteResult> => ({
-        handled: true,
-        sessionId: 'worker-42',
-        taskId: 'task-1',
+  it('Thread 内命中已绑定 Worker 时仍注入 Dispatch，并附加 worker_id 属性且跳过根消息引用拉取', async () => {
+    const resolveThreadWorker = vi.fn(
+      async (): Promise<BoundWorkerInfo | undefined> => ({
+        id: 'task-1',
+        title: '重构卡片',
+        archived: true,
       }),
     );
     const { instance, inject, json } = await bridge(ready(), true, {
       windowMs: 20,
-      routeThreadBatch,
+      resolveThreadWorker,
     });
     await instance.handleEvent(
       event({
@@ -302,20 +320,26 @@ describe('EventBridge.handleEvent', () => {
       }),
     );
     expect(json).not.toHaveBeenCalled();
-    expect(routeThreadBatch).toHaveBeenCalledTimes(1);
-    expect(routeThreadBatch.mock.calls[0]?.[0]).toMatchObject({
+    expect(resolveThreadWorker).toHaveBeenCalledTimes(1);
+    expect(resolveThreadWorker).toHaveBeenCalledWith({
       threadId: 'omt_1',
       rootId: 'om_root_1',
-      messages: [expect.objectContaining({ id: 'om_in_thread', text: '再加个单测' })],
     });
-    expect(inject).not.toHaveBeenCalled();
+    expect(inject).toHaveBeenCalledTimes(1);
+    const text = String(inject.mock.calls[0]?.[0] ?? '');
+    expect(text).toContain('thread_id="omt_1"');
+    expect(text).toContain('root_id="om_root_1"');
+    expect(text).toContain('worker_id="task-1"');
+    expect(text).toContain('worker_title="重构卡片"');
+    expect(text).toContain('worker_archived="true"');
+    expect(text).toContain('再加个单测');
   });
 
-  it('Thread 未绑定任务（handled: false）时回退注入 SA，且不同 Thread 不合并成同一批', async () => {
-    const routeThreadBatch = vi.fn(async (): Promise<ThreadRouteResult> => ({ handled: false }));
+  it('Thread 未绑定任务（undefined）时正常注入 Dispatch 且不带 worker_id，且不同 Thread 不合并成同一批', async () => {
+    const resolveThreadWorker = vi.fn(async (): Promise<BoundWorkerInfo | undefined> => undefined);
     const { instance, inject } = await bridge(ready(), true, {
       windowMs: 20,
-      routeThreadBatch,
+      resolveThreadWorker,
     });
     const first = instance.handleEvent(
       event({
@@ -336,8 +360,9 @@ describe('EventBridge.handleEvent', () => {
       }),
     );
     await Promise.all([first, second]);
-    expect(routeThreadBatch).toHaveBeenCalledTimes(2);
+    expect(resolveThreadWorker).toHaveBeenCalledTimes(2);
     expect(inject).toHaveBeenCalledTimes(2);
+    expect(String(inject.mock.calls[0]?.[0] ?? '')).not.toContain('worker_id=');
   });
 
   it('批次内按创建时间升序拼接', async () => {

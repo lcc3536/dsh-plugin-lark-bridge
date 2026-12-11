@@ -77,26 +77,12 @@ export type BridgeEvent =
 export type BridgeEventListener = (event: BridgeEvent) => void;
 
 /** 一条待直达任务会话的 Thread 内消息。 */
-export interface ThreadRouteMessage {
+/** Topic 绑定的 Worker 元信息，附加到注入 Dispatch 的 `<lark-message>` 属性上。 */
+export interface BoundWorkerInfo {
   readonly id: string;
-  readonly text: string;
-  readonly formatted: string;
-  readonly createdAt: number;
-  readonly receivedAt: number;
+  readonly title?: string;
+  readonly archived?: boolean;
 }
-
-/** 一批同 Thread 消息的直达路由请求。 */
-export interface ThreadRouteRequest {
-  readonly threadId: string;
-  readonly rootId: string;
-  readonly messages: readonly ThreadRouteMessage[];
-  readonly timing?: { readonly firstCreatedAt: number; readonly lastCreatedAt: number };
-}
-
-/** Thread 直达路由结果：`handled: true` 表示已直接投递给任务会话，不再唤醒 SA。 */
-export type ThreadRouteResult =
-  | { readonly handled: false }
-  | { readonly handled: true; readonly sessionId: string; readonly taskId: string };
 
 /** EventBridge 的依赖。 */
 export interface BridgeDeps {
@@ -115,8 +101,11 @@ export interface BridgeDeps {
   readonly onEvent?: BridgeEventListener;
   /** 按 message_id 查询本地卡片索引，作为 interactive 引用解析兜底。 */
   readonly lookupCard?: LookupCardMeta;
-  /** 将 P2P Thread 内消息直接路由到对应任务会话（含已归档任务自动恢复）；未绑定任务时返回 handled: false 回退 SA。 */
-  readonly routeThreadBatch?: (request: ThreadRouteRequest) => Promise<ThreadRouteResult>;
+  /** 按 P2P Thread / root_id 解析绑定的 Worker 元信息（仍统一注入 Dispatch，不旁路绕过）。 */
+  readonly resolveThreadWorker?: (query: {
+    readonly threadId: string;
+    readonly rootId: string;
+  }) => Promise<BoundWorkerInfo | undefined>;
 }
 
 /** 等待注入的一条飞书消息。 */
@@ -164,19 +153,6 @@ function clusterKeyOf(event: FeishuEvent): string {
   return '';
 }
 
-/** 提取发往任务会话的纯正文（保留非同批的引用上下文）。 */
-function taskPlainTextOf(
-  event: FeishuEvent,
-  quote: QuotedMessage | undefined,
-  omitQuote: boolean,
-): string {
-  const text = typeof event.content === 'string' ? event.content.trim() : '';
-  const type = String(event.message_type ?? event.msg_type ?? 'text');
-  const body = text === '' ? `[${type} 消息]` : text;
-  if (quote === undefined || omitQuote) return body;
-  return `${formatQuote(quote)}\n${body}`;
-}
-
 /**
  * 把一条飞书消息渲染为 `<lark-message>` 块。
  * @param event - 飞书事件。
@@ -186,7 +162,7 @@ function taskPlainTextOf(
 export function formatLarkMessage(
   event: FeishuEvent,
   quote?: QuotedMessage,
-  options: { readonly omitQuote?: boolean } = {},
+  options: { readonly omitQuote?: boolean; readonly boundWorker?: BoundWorkerInfo } = {},
 ): string {
   const time = formatTime(parseTimestamp(event.timestamp ?? event.create_time));
   const text = typeof event.content === 'string' ? event.content.trim() : '';
@@ -196,8 +172,19 @@ export function formatLarkMessage(
   const threadId = escapeAttribute(threadIdOf(event));
   const rootId = escapeAttribute(rootIdOf(event));
   const attributes = [`message_id="${id}"`];
-  if (threadId !== '') attributes.push(`thread_id="${threadId}"`);
-  if (rootId !== '') attributes.push(`root_id="${rootId}"`);
+  if (threadId !== '') {
+    attributes.push(`thread_id="${threadId}"`);
+    if (rootId !== '') attributes.push(`root_id="${rootId}"`);
+    if (options.boundWorker !== undefined) {
+      attributes.push(`worker_id="${escapeAttribute(options.boundWorker.id)}"`);
+      if (options.boundWorker.title !== undefined && options.boundWorker.title.trim() !== '') {
+        attributes.push(`worker_title="${escapeAttribute(options.boundWorker.title.trim())}"`);
+      }
+      if (options.boundWorker.archived === true) {
+        attributes.push('worker_archived="true"');
+      }
+    }
+  }
   if (replyTo !== '') attributes.push(`reply_to="${replyTo}"`);
   if (time !== '') attributes.push(`time="${time}"`);
   let body = text === '' ? `[${type} 消息]` : escapeBlockText(text);
@@ -474,15 +461,6 @@ export class EventBridge {
       const batch = this.queue.splice(0, splitAt);
       hasRemainder = this.queue.length > 0;
       const batchIds = new Set(batch.map((item) => item.id));
-      const formattedItems = batch.map((item) => {
-        const omitQuote = item.quote !== undefined && batchIds.has(item.quote.messageId);
-        return {
-          item,
-          formatted: formatLarkMessage(item.event, item.quote, { omitQuote }),
-          plainText: taskPlainTextOf(item.event, item.quote, omitQuote),
-        };
-      });
-      const text = formattedItems.map((entry) => entry.formatted).join('\n');
       const ids = describeQueue(batch);
       const firstCreatedAt = batch[0]?.createdAt;
       const lastCreatedAt = batch[batch.length - 1]?.createdAt;
@@ -494,39 +472,29 @@ export class EventBridge {
       const batchThreadId = firstEvent === undefined ? '' : threadIdOf(firstEvent);
       const batchRootId = firstEvent === undefined ? '' : rootIdOf(firstEvent);
       try {
-        let deliveredSessionId: string | undefined;
-        let deliveredCreated = false;
-        let routedTaskId: string | undefined;
-        if (
-          (batchThreadId !== '' || batchRootId !== '') &&
-          this.deps.routeThreadBatch !== undefined
-        ) {
-          const routed = await this.deps.routeThreadBatch({
+        let boundWorker: BoundWorkerInfo | undefined;
+        if (batchThreadId !== '' && this.deps.resolveThreadWorker !== undefined) {
+          boundWorker = await this.deps.resolveThreadWorker({
             threadId: batchThreadId,
             rootId: batchRootId,
-            messages: formattedItems.map(({ item, formatted, plainText }) => ({
-              id: item.id,
-              text: plainText,
-              formatted,
-              createdAt: item.createdAt,
-              receivedAt: item.receivedAt,
-            })),
-            ...(timing === undefined ? {} : { timing }),
           });
-          if (routed.handled) {
-            deliveredSessionId = routed.sessionId;
-            routedTaskId = routed.taskId;
-          }
         }
-        if (deliveredSessionId === undefined) {
-          const result = await this.deps.sessions.inject(
-            text,
-            batch.map((item) => item.id),
-            timing,
-          );
-          deliveredSessionId = result.sessionId;
-          deliveredCreated = result.created;
-        }
+        const text = batch
+          .map((item) => {
+            const omitQuote = item.quote !== undefined && batchIds.has(item.quote.messageId);
+            return formatLarkMessage(item.event, item.quote, {
+              omitQuote,
+              ...(boundWorker === undefined ? {} : { boundWorker }),
+            });
+          })
+          .join('\n');
+        const result = await this.deps.sessions.inject(
+          text,
+          batch.map((item) => item.id),
+          timing,
+        );
+        const deliveredSessionId = result.sessionId;
+        const deliveredCreated = result.created;
         for (const item of batch) {
           this.deps.reactions?.onQueued(item.id, deliveredSessionId);
           this.deps.onEvent?.({
@@ -538,15 +506,10 @@ export class EventBridge {
             receivedAt: item.receivedAt,
           });
         }
-        if (routedTaskId !== undefined) {
-          this.deps.logger.info(
-            `lark-bridge: routed ${batch.length} thread message(s) [${ids}] directly to task ${routedTaskId} (session ${deliveredSessionId})`,
-          );
-        } else {
-          this.deps.logger.info(
-            `lark-bridge: delivered ${batch.length} message(s) [${ids}] to session ${deliveredSessionId} (created=${String(deliveredCreated)})`,
-          );
-        }
+        const workerTag = boundWorker === undefined ? '' : `, boundWorker=${boundWorker.id}`;
+        this.deps.logger.info(
+          `lark-bridge: delivered ${batch.length} message(s) [${ids}] to session ${deliveredSessionId} (created=${String(deliveredCreated)}${workerTag})`,
+        );
       } catch (error) {
         const errText = describeError(error);
         for (const item of batch) {

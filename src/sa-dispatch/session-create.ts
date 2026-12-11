@@ -169,7 +169,7 @@ export function buildWorkerCreateTool(deps: WorkerCreateDeps): ToolDefinition {
       message_id: {
         type: 'string',
         description:
-          '触发该 Worker 的飞书消息 message_id（在未绑定话题内时传 root_id），用于绑定 1 Worker = 1 Thread。',
+          '触发该 Worker 的最新一条用户消息 message_id（同批多条取最后一条；仅当消息自带 thread_id、处于未绑定话题内时传 root_id），用于绑定 1 Worker = 1 Thread。',
       },
       provider: {
         type: 'string',

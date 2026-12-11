@@ -5,8 +5,21 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+/** Windows 上优先选用 Git Bash，避免落到 WSL 的 C:\Windows\System32\bash.exe。 */
+const BASH =
+  process.platform === 'win32'
+    ? (['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe'].find(
+        (candidate) => existsSync(candidate),
+      ) ?? 'bash')
+    : 'bash';
+
+/** 将本地目录转为 file:// URL，避免 MSYS git 把 `C:\...` 误判为 SSH 主机。 */
+function gitUrl(dir: string): string {
+  return process.platform === 'win32' ? pathToFileURL(dir).href : dir;
+}
 
 /** 仓库根目录（tests/ 的上一级）。 */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -49,7 +62,7 @@ function git(cwd: string, ...args: string[]): string {
 
 /** 在 cwd 下运行 sync-main.sh --json。 */
 function sync(cwd: string): RunResult {
-  return run('bash', [SCRIPT, '--json'], cwd);
+  return run(BASH, [SCRIPT, '--json'], cwd);
 }
 
 /** 解析成功输出的 JSON 行。 */
@@ -70,14 +83,14 @@ describe('sync-main.sh', { timeout: 30_000 }, () => {
     repo = path.join(base, 'proj');
     other = path.join(base, 'other');
     git(base, 'init', '--quiet', '--bare', '-b', 'main', origin);
-    git(base, 'clone', '--quiet', origin, repo);
+    git(base, 'clone', '--quiet', gitUrl(origin), repo);
     git(repo, 'checkout', '--quiet', '-b', 'main');
     writeFileSync(path.join(repo, '.gitignore'), 'worktrees/\nignored.txt\n');
     writeFileSync(path.join(repo, 'README.md'), '# proj\n');
     git(repo, 'add', '-A');
     git(repo, 'commit', '--quiet', '-m', 'init');
     git(repo, 'push', '--quiet', '-u', 'origin', 'main');
-    git(base, 'clone', '--quiet', origin, other);
+    git(base, 'clone', '--quiet', gitUrl(origin), other);
   });
 
   afterEach(() => {
@@ -184,7 +197,7 @@ describe('sync-main.sh', { timeout: 30_000 }, () => {
     writeFileSync(path.join(other, 'sync-main.sh'), 'echo REWRITTEN\nexit 9\n');
     git(other, 'commit', '--quiet', '-am', 'rewrite script');
     git(other, 'push', '--quiet', 'origin', 'main');
-    const res = run('bash', [local, '--json'], repo);
+    const res = run(BASH, [local, '--json'], repo);
     expect(res.status).toBe(0);
     expect(res.stdout).not.toContain('REWRITTEN');
     expect(json(res).UPDATED).toBe(true);
