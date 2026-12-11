@@ -61,7 +61,7 @@ export interface WorkspaceNoteInput {
   notes?: string;
 }
 
-const TASK_ID_PATTERN = /^task-\d{14}-[0-9a-f]{4}$/;
+const TASK_ID_PATTERN = /^(?:worker|task)-\d{14}-[0-9a-f]{4}$/;
 
 /** 单行非空文本。 */
 const line = z

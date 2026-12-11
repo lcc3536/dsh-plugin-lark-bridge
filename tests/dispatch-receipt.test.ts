@@ -1,0 +1,153 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import type { LarkCli } from '../src/cli.ts';
+import {
+  buildDispatchReceiptCards,
+  extractDispatchReceipt,
+  receiptMetaLineOf,
+  receiptSummaryOf,
+  sendDispatchReceipt,
+} from '../src/dispatch-receipt.ts';
+
+describe('dispatch-receipt', () => {
+  it('从 worker_create 与 worker_send 提取完整 prompt 与逻辑元数据', () => {
+    expect(extractDispatchReceipt('worker_stop', {}, {})).toBeUndefined();
+    expect(extractDispatchReceipt('worker_create', null, {})).toBeUndefined();
+    expect(extractDispatchReceipt('worker_create', { prompt: 'x' }, {})).toBeUndefined();
+
+    const created = extractDispatchReceipt(
+      'worker_create',
+      {
+        title: '修复登录鉴权',
+        prompt: '排查 src/auth.ts 的竞态问题并补齐测试',
+        workspace_id: 'custom',
+        message_id: 'om_root_1',
+        model: 'gemini-4-neon',
+      },
+      {
+        workerId: 'worker-20261211184500-a1b2',
+        sessionId: 'sess-w1',
+        workspaceId: 'custom',
+        agentPreset: 'coding',
+        title: '修复登录鉴权',
+      },
+    );
+    expect(created).toEqual({
+      kind: 'create',
+      workerId: 'worker-20261211184500-a1b2',
+      sessionId: 'sess-w1',
+      title: '修复登录鉴权',
+      prompt: '排查 src/auth.ts 的竞态问题并补齐测试',
+      workspaceId: 'custom',
+      model: 'gemini-4-neon',
+      agentPreset: 'coding',
+      turn: 1,
+      replyTo: 'om_root_1',
+    });
+    expect(receiptSummaryOf(created!)).toBe('已派发 · 修复登录鉴权');
+    expect(receiptMetaLineOf(created!)).toBe(
+      'worker-20261211184500-a1b2 · 第 1 轮 · custom · gemini-4-neon · preset:coding',
+    );
+
+    const sent = extractDispatchReceipt(
+      'worker_send',
+      { worker_id: 'worker-1', text: '把单测也跑一下' },
+      { workerId: 'worker-1', sessionId: 'sess-w1', title: '修复登录', restored: true },
+      2,
+      'claude-sonnet-5.5',
+    );
+    expect(sent?.turn).toBe(3);
+    expect(sent?.restored).toBe(true);
+    expect(receiptSummaryOf(sent!)).toBe('已恢复并转交 · 修复登录');
+    expect(receiptMetaLineOf(sent!)).toBe('worker-1 · 第 3 轮 · claude-sonnet-5.5 · 已恢复归档');
+
+    const normalSend = extractDispatchReceipt(
+      'worker_send',
+      { worker_id: 'worker-2', text: '补充说明' },
+      { workerId: 'worker-2', sessionId: 'sess-w2' },
+      0,
+    );
+    expect(receiptSummaryOf(normalSend!)).toBe('已转交');
+  });
+
+  it('buildDispatchReceiptCards 直接铺开展示完整 prompt 并在底部附极简元数据', () => {
+    const receipt = extractDispatchReceipt(
+      'worker_create',
+      { prompt: '## 步骤\n1. 读取配置\n2. 运行测试' },
+      { workerId: 'worker-1', sessionId: 'sess-1', workspaceId: 'ws-a', title: '巡检' },
+    )!;
+    const cards = buildDispatchReceiptCards(receipt);
+    expect(cards).toHaveLength(1);
+    const body = cards[0]?.body as { elements: Array<Record<string, unknown>> };
+    expect(body.elements[0]).toEqual({
+      tag: 'markdown',
+      content: '## 步骤\n1. 读取配置\n2. 运行测试',
+    });
+    expect(body.elements[1]).toEqual({ tag: 'hr' });
+    expect(body.elements[2]).toEqual({
+      tag: 'markdown',
+      content: "<font color='grey'>worker-1 · 第 1 轮 · ws-a</font>",
+      text_size: 'notation',
+    });
+  });
+
+  it('sendDispatchReceipt 优先回复到 Worker Thread 并写入卡片索引；缺少 owner 时直接返回 false', async () => {
+    const jsonMock = vi.fn().mockResolvedValue({ message_id: 'om_receipt_1' });
+    const cli = { json: jsonMock } as unknown as LarkCli;
+    const onCardSent = vi.fn().mockRejectedValueOnce(new Error('index err'));
+
+    const receipt = extractDispatchReceipt(
+      'worker_send',
+      { worker_id: 'worker-1', text: '继续执行' },
+      { workerId: 'worker-1', sessionId: 'sess-1' },
+      1,
+    )!;
+
+    expect(
+      await sendDispatchReceipt({ getCli: () => cli, getOwner: () => undefined }, receipt),
+    ).toBe(false);
+
+    const ok = await sendDispatchReceipt(
+      {
+        getCli: () => cli,
+        getOwner: () => 'ou_owner',
+        resolveTask: async () => ({
+          id: 'worker-1',
+          title: '排查',
+          sessionId: 'sess-1',
+          workspaceId: 'ws-1',
+          rootMessageId: 'om_root_1',
+        }),
+        onCardSent,
+      },
+      receipt,
+    );
+    expect(ok).toBe(true);
+    expect(jsonMock).toHaveBeenCalledTimes(1);
+    const argv = jsonMock.mock.calls[0]?.[0] as string[];
+    expect(argv).toContain('+messages-reply');
+    expect(argv).toContain('om_root_1');
+    expect(argv).toContain('--reply-in-thread');
+    expect(onCardSent).toHaveBeenCalledWith('om_receipt_1', {
+      summary: '已转交 · 排查',
+      taskId: 'worker-1',
+      taskTitle: '排查',
+    });
+
+    // resolveTask 失败且无 replyTo 时直接发送给 owner
+    jsonMock.mockClear();
+    await sendDispatchReceipt(
+      {
+        getCli: () => cli,
+        getOwner: () => 'ou_owner',
+        resolveTask: async () => {
+          throw new Error('ledger unavailable');
+        },
+      },
+      receipt,
+    );
+    const directArgv = jsonMock.mock.calls[0]?.[0] as string[];
+    expect(directArgv).toContain('+messages-send');
+    expect(directArgv).toContain('ou_owner');
+  });
+});

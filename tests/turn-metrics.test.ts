@@ -1,0 +1,264 @@
+import { describe, expect, it } from 'vitest';
+
+import { PricingCatalog } from '../src/pricing.ts';
+import {
+  buildExecutionDetailsMarkdown,
+  detectAnomalies,
+  formatDuration,
+  formatMetricsBlock,
+  formatMetricsForBubble,
+  formatTokenCount,
+  mergeSpansMs,
+  TurnMetricsCollector,
+} from '../src/turn-metrics.ts';
+
+describe('turn-metrics helpers', () => {
+  it('mergeSpansMs 合并重叠区间，正确去重并发工具耗时', () => {
+    expect(mergeSpansMs([])).toBe(0);
+    expect(mergeSpansMs([{ start: 100, end: 50 }])).toBe(0);
+    expect(
+      mergeSpansMs([
+        { start: 100, end: 500 },
+        { start: 200, end: 600 },
+        { start: 250, end: 400 },
+        { start: 800, end: 1_000 },
+      ]),
+    ).toBe(700);
+  });
+
+  it('formatTokenCount 与 formatDuration 格式化各量级', () => {
+    expect(formatTokenCount(0)).toBe('0');
+    expect(formatTokenCount(850)).toBe('850');
+    expect(formatTokenCount(18_400)).toBe('18.4k');
+    expect(formatTokenCount(20_000)).toBe('20k');
+    expect(formatTokenCount(125_400)).toBe('125k');
+    expect(formatTokenCount(1_250_000)).toBe('1.25M');
+
+    expect(formatDuration(0)).toBe('0.0s');
+    expect(formatDuration(450)).toBe('450ms');
+    expect(formatDuration(14_200)).toBe('14.2s');
+    expect(formatDuration(120_000)).toBe('2m');
+    expect(formatDuration(135_000)).toBe('2m15s');
+  });
+});
+
+describe('TurnMetricsCollector', () => {
+  it('从完整 Worker session/event 序列折叠单轮与累计指标并渲染双行脚注与执行详情', () => {
+    const pricing = new PricingCatalog();
+    let clock = 1_000;
+    const collector = new TurnMetricsCollector({
+      pricing,
+      isDispatchSession: (id) => id === 'sess-dispatch',
+      now: () => clock,
+    });
+
+    // 非法事件静默忽略
+    collector.recordEvent('sess-w1', null);
+    collector.recordEvent('sess-w1', { type: '' });
+    expect(collector.snapshot('sess-w1')).toBeUndefined();
+    expect(collector.turnCount('sess-w1')).toBe(0);
+
+    collector.recordEvent('sess-w1', {
+      type: 'request/context',
+      time: 1_000,
+      data: { capacity: { contextWindow: 200_000 } },
+    });
+    collector.recordEvent('sess-w1', {
+      type: 'request/header',
+      time: 1_000,
+      data: { header: { config: { model: 'gemini-4-neon', reasoningEffort: 'high' } } },
+    });
+    collector.recordEvent('sess-w1', { type: 'turn/start', time: 1_000, data: { turn: 1 } });
+    collector.recordEvent('sess-w1', { type: 'step/start', time: 1_000, data: { step: 1 } });
+    collector.recordEvent('sess-w1', {
+      type: 'assistant/message',
+      time: 4_000,
+      data: {
+        message: { source: { model: 'gemini-4-neon' } },
+        usage: {
+          inputTokens: 2_000,
+          cacheReadTokens: 16_000,
+          cacheWriteTokens: 0,
+          outputTokens: 1_000,
+        },
+      },
+    });
+    // 并发工具调用（[4000, 6000] 与 [4500, 6500] → 并集 2500ms）+ edit/write 文件收集 + send_report 过滤
+    collector.recordEvent('sess-w1', {
+      type: 'tool/call',
+      time: 4_000,
+      data: { callId: 'c1', name: 'edit', arguments: { file_path: 'D:/repo/src/a.ts' } },
+    });
+    collector.recordEvent('sess-w1', {
+      type: 'tool/call',
+      time: 4_500,
+      data: { callId: 'c2', name: 'write', arguments: { file_path: 'D:/repo/src/b.ts' } },
+    });
+    collector.recordEvent('sess-w1', {
+      type: 'tool/call',
+      time: 4_600,
+      data: { callId: 'c3', name: 'subagent', arguments: {} },
+    });
+    collector.recordEvent('sess-w1', {
+      type: 'tool/call',
+      time: 4_700,
+      data: { callId: 'c4', name: 'send_report', arguments: {} },
+    });
+    collector.recordEvent('sess-w1', {
+      type: 'tool/result',
+      time: 6_000,
+      data: { callId: 'c1', isError: false },
+    });
+    collector.recordEvent('sess-w1', {
+      type: 'tool/result',
+      time: 6_500,
+      data: { callId: 'c2', isError: false },
+    });
+    collector.recordEvent('sess-w1', {
+      type: 'tool/result',
+      time: 5_000,
+      data: { callId: 'c3', isError: false },
+    });
+    collector.recordEvent('sess-w1', {
+      type: 'tool/result',
+      time: 5_100,
+      data: { callId: 'c4', isError: false },
+    });
+    collector.recordEvent('sess-w1', {
+      type: 'turn/end',
+      time: 7_000,
+      data: { reason: { kind: 'completed' } },
+    });
+
+    const snap = collector.snapshot('sess-w1');
+    expect(snap).toBeDefined();
+    expect(snap?.role).toBe('worker');
+    expect(snap?.turn).toBe(1);
+    expect(snap?.steps).toBe(1);
+    expect(snap?.durationMs).toBe(6_000);
+    expect(snap?.llmMs).toBe(3_000);
+    expect(snap?.toolMs).toBe(2_500);
+    expect(snap?.toolCallCount).toBe(3); // send_report excluded
+    expect(snap?.subagentCount).toBe(1);
+    expect(snap?.modifiedFiles).toEqual(['D:/repo/src/a.ts', 'D:/repo/src/b.ts']);
+    expect(snap?.contextPercent).toBe(9);
+    expect(collector.turnCount('sess-w1')).toBe(1);
+    expect(collector.lastModel('sess-w1')).toBe('gemini-4-neon');
+
+    const block = formatMetricsBlock(snap!, {
+      workerId: 'worker-20261211184000-a1b2',
+      statusLabel: '待命',
+      workspaceId: 'custom',
+      webGuiUrl: 'http://127.0.0.1:28888/?session=sess-w1',
+    });
+    expect(block.anomalies).toEqual([]);
+    expect(block.primaryLine).toBe('gemini-4-neon · 18k/1k · 89% cache · ¥0.16 · 6.0s');
+    expect(block.workerLine).toBe(
+      'worker-20261211184000-a1b2 · 第 1 轮 · 1 step · ctx 9% · 累计 ¥0.16 · 待命',
+    );
+    expect(block.detailsMarkdown).toContain('LLM 3.0s · Tool 2.5s');
+    expect(block.detailsMarkdown).toContain('`a.ts`、`b.ts`');
+    expect(block.detailsMarkdown).toContain('http://127.0.0.1:28888/?session=sess-w1');
+
+    const bubble = formatMetricsForBubble(block);
+    expect(bubble).toBe(`${block.primaryLine}\n${block.workerLine}`);
+    clock = 9_000;
+    expect(collector.snapshot('sess-w1')?.durationMs).toBe(6_000);
+  });
+
+  it('纯 Dispatch 进行中轮次退化为单行脚注，并自动检测全部 7 类异常信号', () => {
+    const pricing = new PricingCatalog();
+    let clock = 10_000;
+    const collector = new TurnMetricsCollector({
+      pricing,
+      isDispatchSession: (id) => id === 'sess-dispatch',
+      now: () => clock,
+    });
+
+    // 无 turn/start 直接收到事件时自动初始化 active turn，并触发全部异常条件
+    collector.recordEvent('sess-dispatch', {
+      type: 'request/context',
+      time: 10_000,
+      data: { contextWindow: 150_000 },
+    });
+    collector.recordEvent('sess-dispatch', {
+      type: 'turn/start',
+      time: 10_000,
+      data: { turn: 2 },
+    });
+    collector.recordEvent('sess-dispatch', { type: 'step/start', time: 10_000 });
+    collector.recordEvent('sess-dispatch', {
+      type: 'assistant/attempt',
+      time: 10_500,
+      data: { attempt: 2 },
+    });
+    collector.recordEvent('sess-dispatch', { type: 'assistant/error', time: 10_600 });
+    collector.recordEvent('sess-dispatch', {
+      type: 'assistant/message',
+      time: 12_000,
+      data: {
+        message: { source: { model: 'claude-haiku-5.5' } },
+        usage: {
+          inputTokens: 110_000,
+          cacheReadTokens: 15_000,
+          cacheWriteTokens: 0,
+          outputTokens: 500,
+        },
+      },
+    });
+    collector.recordEvent('sess-dispatch', {
+      type: 'tool/call',
+      time: 12_000,
+      data: { callId: 't1', name: 'pwsh', arguments: {} },
+    });
+    collector.recordEvent('sess-dispatch', {
+      type: 'tool/result',
+      time: 12_500,
+      data: { callId: 't1', isError: true },
+    });
+    // 仍在进行中的工具调用
+    collector.recordEvent('sess-dispatch', {
+      type: 'tool/call',
+      time: 12_600,
+      data: { callId: 't2', name: 'read', arguments: {} },
+    });
+    collector.recordEvent('sess-dispatch', { type: 'compaction/end', time: 12_700 });
+
+    clock = 13_000;
+    const liveSnap = collector.snapshot('sess-dispatch')!;
+    expect(liveSnap.role).toBe('dispatch');
+    expect(liveSnap.durationMs).toBe(3_000);
+    expect(liveSnap.toolMs).toBe(900); // 500ms + 400ms open tool
+
+    const dispatchBlock = formatMetricsBlock(liveSnap);
+    expect(dispatchBlock.primaryLine.startsWith('dispatch · claude-haiku-5.5')).toBe(true);
+    expect(dispatchBlock.workerLine).toBeUndefined();
+    expect(dispatchBlock.anomalies.some((a) => a.includes('上下文压缩'))).toBe(true);
+    expect(dispatchBlock.anomalies.some((a) => a.includes('上下文占用 83%'))).toBe(true);
+    expect(dispatchBlock.anomalies.some((a) => a.includes('长上下文阶梯价'))).toBe(true);
+    expect(dispatchBlock.anomalies.some((a) => a.includes('pwsh×1'))).toBe(true);
+    expect(dispatchBlock.anomalies.some((a) => a.includes('LLM 重试×2'))).toBe(true);
+    expect(dispatchBlock.anomalies.some((a) => a.includes('缓存命中率偏低'))).toBe(true);
+
+    // 结束为异常原因
+    collector.recordEvent('sess-dispatch', {
+      type: 'turn/end',
+      time: 13_500,
+      data: { reason: { kind: 'interrupted' } },
+    });
+    const endedSnap = collector.snapshot('sess-dispatch')!;
+    const alerts = detectAnomalies(endedSnap);
+    expect(alerts.some((a) => a.includes('非正常结束 (interrupted)'))).toBe(true);
+
+    // 气泡含异常行
+    const bubbleText = formatMetricsForBubble(formatMetricsBlock(endedSnap));
+    expect(bubbleText).toContain('⚡ 本轮已触发上下文压缩');
+
+    // 超过 8 个修改文件时截断展示
+    const manyFilesDetails = buildExecutionDetailsMarkdown({
+      ...endedSnap,
+      modifiedFiles: Array.from({ length: 10 }, (_, i) => `/repo/f${i}.ts`),
+    });
+    expect(manyFilesDetails).toContain('等 10 个文件');
+  });
+});

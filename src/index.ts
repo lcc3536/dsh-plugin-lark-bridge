@@ -11,11 +11,13 @@ import { CardIndexStore } from './card-index.ts';
 import { LarkCli, resolveNativeLarkCli } from './cli.ts';
 import { cardIndexPath, type PluginConfig, readConfig, statePath } from './config.ts';
 import { PLUGIN_LABEL } from './constants.ts';
+import { extractDispatchReceipt, sendDispatchReceipt } from './dispatch-receipt.ts';
 import type { LarkSuperAgentService, WorkspaceRegistryLike } from './lark-super-agent/api.ts';
 import { larkLastCreatedAtOf, larkMessageIdsOf } from './message.ts';
 import { findTaskByThreadOrRoot, readActiveTasks, resolveTask } from './notify-tasks.ts';
 import { LOG_RETENTION_DAYS, logDirForWorkspace, ObservabilityLogger } from './observability.ts';
 import { createHybridReactionClient } from './openapi-reactions.ts';
+import { PricingCatalog } from './pricing.ts';
 import {
   createLarkReactionClient,
   MessageReactionTracker,
@@ -26,6 +28,7 @@ import { type ConnectionLike, registerRoutes, type WebServerLike } from './route
 import { SessionManager } from './sessions.ts';
 import { StateStore } from './state.ts';
 import { buildNotifyTool } from './tools.ts';
+import { formatMetricsBlock, TurnMetricsCollector } from './turn-metrics.ts';
 import type { Agent, Context } from './types.ts';
 import { describeError } from './utils.ts';
 import { WorkspaceSelection } from './workspace.ts';
@@ -51,6 +54,12 @@ export function apply(ctx: Context, config?: unknown): void {
   const initialLogDir = logDirForWorkspace(current.workspaceRoot);
   const observability = new ObservabilityLogger({
     ...(initialLogDir === undefined ? {} : { logDir: initialLogDir }),
+    isDispatchSession: (sessionId) => store.current.sessionId === sessionId,
+  });
+  const pricing = new PricingCatalog();
+  pricing.maybeRefresh();
+  const metrics = new TurnMetricsCollector({
+    pricing,
     isDispatchSession: (sessionId) => store.current.sessionId === sessionId,
   });
   void store.load().then((state) => {
@@ -188,10 +197,49 @@ export function apply(ctx: Context, config?: unknown): void {
       return false;
     }
   };
+  const webGuiSessionUrl = (sessionId: string): string | undefined => {
+    const server = ctx.get('webServer') as { readonly url?: unknown } | undefined;
+    const rawBase =
+      typeof server?.url === 'string' && server.url.trim() !== ''
+        ? server.url.trim()
+        : typeof process.env['DSH_WEB_URL'] === 'string' && process.env['DSH_WEB_URL'].trim() !== ''
+          ? process.env['DSH_WEB_URL'].trim()
+          : undefined;
+    if (rawBase === undefined) return undefined;
+    return `${rawBase.replace(/\/+$/, '')}/?session=${encodeURIComponent(sessionId)}`;
+  };
   const notifyTool = buildNotifyTool({
     getCli: () => cli,
     getOwner: () => auth.current.ownerOpenId,
     resolveTask: (taskId) => resolveTask(taskId),
+    resolveMetrics: ({ dispatchSessionId, worker }) => {
+      pricing.maybeRefresh();
+      if (worker !== undefined) {
+        const snap = metrics.snapshot(worker.sessionId);
+        if (snap === undefined) return undefined;
+        const statusLabel =
+          worker.archived === true
+            ? '已归档'
+            : snap.endReason === undefined
+              ? '执行中'
+              : snap.endReason === 'completed'
+                ? '待命'
+                : '异常';
+        const webGuiUrl = webGuiSessionUrl(worker.sessionId);
+        return formatMetricsBlock(snap, {
+          workerId: worker.id,
+          statusLabel,
+          ...(worker.workspaceId === undefined ? {} : { workspaceId: worker.workspaceId }),
+          sessionId: worker.sessionId,
+          ...(webGuiUrl === undefined ? {} : { webGuiUrl }),
+        });
+      }
+      if (dispatchSessionId !== undefined) {
+        const snap = metrics.snapshot(dispatchSessionId);
+        return snap === undefined ? undefined : formatMetricsBlock(snap);
+      }
+      return undefined;
+    },
     isBridgeAgent,
     onCardSent: (messageId, meta) => cardIndex.record(messageId, meta),
     onDelivered: (sessionId) => reactions.onReplied(sessionId),
@@ -255,6 +303,34 @@ export function apply(ctx: Context, config?: unknown): void {
       if (typeof sessionId === 'string' && sessionId !== '') {
         reactions.onDispatched(sessionId);
       }
+      const valueObj =
+        typeof result.value === 'object' && result.value !== null && !Array.isArray(result.value)
+          ? (result.value as Record<string, unknown>)
+          : undefined;
+      const workerSessionId =
+        typeof valueObj?.['sessionId'] === 'string' ? valueObj['sessionId'] : undefined;
+      const receipt = extractDispatchReceipt(
+        exec.name,
+        exec.arguments,
+        result.value,
+        workerSessionId === undefined ? 0 : metrics.turnCount(workerSessionId),
+        workerSessionId === undefined ? undefined : metrics.lastModel(workerSessionId),
+      );
+      if (receipt !== undefined) {
+        void sendDispatchReceipt(
+          {
+            getCli: () => cli,
+            getOwner: () => auth.current.ownerOpenId,
+            resolveTask: (id) => resolveTask(id),
+            onCardSent: (messageId, meta) => cardIndex.record(messageId, meta),
+          },
+          receipt,
+        ).catch((error) => {
+          ctx.logger.warn(
+            `[${PLUGIN_LABEL}] failed to send dispatch receipt for ${receipt.workerId}: ${describeError(error)}`,
+          );
+        });
+      }
     }
     return next();
   });
@@ -263,6 +339,7 @@ export function apply(ctx: Context, config?: unknown): void {
     const sessionId = session.id;
     if (typeof sessionId !== 'string' || sessionId === '') return;
     observability.recordSessionEvent(sessionId, event);
+    metrics.recordEvent(sessionId, event);
     const record = event as { readonly type?: unknown; readonly data?: unknown };
     const data =
       typeof record.data === 'object' && record.data !== null

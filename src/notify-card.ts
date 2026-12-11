@@ -2,18 +2,22 @@
  * 飞书通知卡片：极简 Card 2.0 构建器。
  * - 支持 6 态配色与单胶囊（info / progress / done / question / error + archived）；
  * - summary 有就写、没有就不写（纯 info 且未归档时渲染无 header 极简卡片，非 info/archived 仅以状态文案作标题）；
- * - taskLabel 放卡片底部可换行灰色小字，消除移动端 subtitle 1 行截断；
+ * - 底部支持纯逻辑采集的极简灰字运行脚注、异常高亮行与默认收起的「执行详情」抽屉；
  * - 正文按最高级标题平铺拆抽屉且默认收起；多章节时外层包一层默认展开的「全部内容」总折叠面板，方便看完后一键完全收起；
  *   超过单卡字节上限时按块/段落边界拆成多张。
- * 导出 NOTIFY_STATUSES、NotifyStatus、isNotifyStatus、CARD_BYTE_LIMIT、MASTER_PANEL_TITLE、CardInput、titleLine 与 buildCards。
+ * 导出 NOTIFY_STATUSES、NotifyStatus、isNotifyStatus、CARD_BYTE_LIMIT、MASTER_PANEL_TITLE、EXECUTION_DETAILS_PANEL_TITLE、CardInput、titleLine 与 buildCards。
  */
 import { cleanTitleLine, type MarkdownSection, sliceMarkdownForCard } from './markdown-slice.ts';
+import type { NotifyMetricsBlock } from './turn-metrics.ts';
 
 /** 单张卡片 JSON 的字节上限；飞书为 30 KB，留出转义膨胀的余量。 */
 export const CARD_BYTE_LIMIT = 28_000;
 
 /** 多章节卡片外层总折叠面板的标题（默认展开，看完后可一键完全收起整条内容）。 */
 export const MASTER_PANEL_TITLE = '全部内容';
+
+/** 卡片底部默认收起的执行详情抽屉标题。 */
+export const EXECUTION_DETAILS_PANEL_TITLE = '执行详情';
 
 /** 通知语义状态枚举。 */
 export const NOTIFY_STATUSES = ['info', 'progress', 'done', 'question', 'error'] as const;
@@ -85,12 +89,14 @@ export interface CardInput {
   readonly markdown: string;
   /** 通知语义状态；缺省按 info 处理。 */
   readonly status?: NotifyStatus;
-  /** 所属任务的显示名「<title> (<task id>)」；有值时写在卡片底部灰色小字行。 */
-  readonly taskLabel?: string;
-  /** 关联任务是否已归档；为 true 时接管为灰色终态主题并仅显示单个「已结束」胶囊。 */
-  readonly taskArchived?: boolean;
+  /** 关联 Worker 的纯名称（仅用于会话列表 / 推送预览 `config.summary`，不重复印在正文底部）。 */
+  readonly workerTitle?: string;
+  /** 关联 Worker 是否已归档；为 true 时接管为灰色终态主题并仅显示单个「已结束」胶囊。 */
+  readonly workerArchived?: boolean;
   /** 正文直接铺开、不加折叠面板；默认走按标题级别平铺折叠（多章节外包一层总折叠）。 */
   readonly plain?: boolean;
+  /** 可选的确定性运行指标脚注、异常高亮与可折叠执行详情抽屉。 */
+  readonly metrics?: NotifyMetricsBlock;
 }
 
 /** 取第一个非空行并清洗前导 `#` / `>` / 成对加粗。 */
@@ -107,26 +113,51 @@ function oneLine(text: string, maxChars = SUMMARY_MAX_CHARS): string {
 /** 构造飞书会话列表与系统推送预览文本。 */
 function previewSummaryOf(
   headerTitle: string | undefined,
-  taskLabel: string | undefined,
+  workerTitle: string | undefined,
   theme: StatusTheme,
 ): string {
   const parts: string[] = [];
   if (theme.summaryPrefix !== undefined) parts.push(theme.summaryPrefix);
   if (headerTitle !== undefined && headerTitle !== theme.tagText) parts.push(headerTitle);
   const head = parts.join(' ');
-  if (head !== '' && taskLabel !== undefined) {
-    return oneLine(`${head} · ${taskLabel}`, PREVIEW_MAX_CHARS);
+  const cleanWorker = workerTitle?.trim() || undefined;
+  if (head !== '' && cleanWorker !== undefined) {
+    return oneLine(`${head} · ${cleanWorker}`, PREVIEW_MAX_CHARS);
   }
-  return oneLine(head || taskLabel || '通知', PREVIEW_MAX_CHARS);
+  return oneLine(head || cleanWorker || '通知', PREVIEW_MAX_CHARS);
 }
 
-/** 构造卡片底部完整任务标识（灰色可换行小字，消灭移动端副标题截断）。 */
-function taskFooterOf(taskLabel: string): Record<string, unknown> {
-  return {
+/** 构造卡片底部确定性运行指标脚注、异常高亮与可折叠「执行详情」抽屉。 */
+function metricsFooterElements(metrics: NotifyMetricsBlock | undefined): Record<string, unknown>[] {
+  if (metrics === undefined) return [];
+  const items: Record<string, unknown>[] = [{ tag: 'hr' }];
+  if (metrics.anomalies.length > 0) {
+    items.push({
+      tag: 'markdown',
+      content: `<font color='orange'>${metrics.anomalies.join(' · ')}</font>`,
+      text_size: 'notation',
+    });
+  }
+  const footerLines =
+    metrics.workerLine === undefined
+      ? metrics.primaryLine
+      : `${metrics.primaryLine}\n${metrics.workerLine}`;
+  items.push({
     tag: 'markdown',
-    content: `<font color='grey'>${taskLabel}</font>`,
+    content: `<font color='grey'>${footerLines}</font>`,
     text_size: 'notation',
-  };
+  });
+  if (metrics.detailsMarkdown !== undefined) {
+    items.push({
+      tag: 'collapsible_panel',
+      expanded: false,
+      padding: '6px 10px 6px 10px',
+      border: { color: 'grey', corner_radius: '6px' },
+      header: { title: { tag: 'plain_text', content: EXECUTION_DETAILS_PANEL_TITLE } },
+      elements: [{ tag: 'markdown', content: metrics.detailsMarkdown, text_size: 'notation' }],
+    });
+  }
+  return items;
 }
 
 /** 构造单个命名折叠面板。 */
@@ -164,9 +195,10 @@ function wrapPageElements(
 /** 生成一张完整 Card 2.0 对象；`headerTitle` 为 undefined 时渲染无 `header` 极简卡片。 */
 function cardWithElements(
   headerTitle: string | undefined,
-  taskLabel: string | undefined,
+  workerTitle: string | undefined,
   theme: StatusTheme,
   elements: readonly Record<string, unknown>[],
+  metrics?: NotifyMetricsBlock,
 ): Record<string, unknown> {
   const tags: Array<Record<string, unknown>> = [];
   if (theme.tagText !== undefined) {
@@ -176,14 +208,14 @@ function cardWithElements(
       color: theme.tagColor,
     });
   }
-  const bodyElements =
-    taskLabel === undefined ? [...elements] : [...elements, taskFooterOf(taskLabel)];
+  const footer = metricsFooterElements(metrics);
+  const bodyElements = footer.length === 0 ? [...elements] : [...elements, ...footer];
   return {
     schema: '2.0',
     config: {
       update_multi: true,
       width_mode: 'default',
-      summary: { content: previewSummaryOf(headerTitle, taskLabel, theme) },
+      summary: { content: previewSummaryOf(headerTitle, workerTitle, theme) },
     },
     ...(headerTitle === undefined
       ? {}
@@ -301,23 +333,31 @@ function splitOversizedElement(
 /** 按元素边界贪心分卡，确保每张卡片序列化后都不超过 CARD_BYTE_LIMIT。 */
 function paginateElements(
   headerTitle: string | undefined,
-  taskLabel: string | undefined,
+  workerTitle: string | undefined,
   theme: StatusTheme,
   elements: readonly Record<string, unknown>[],
   wrapMultiple: boolean,
+  metrics?: NotifyMetricsBlock,
 ): Record<string, unknown>[] {
   // 优先尝试单张卡片直接装下（绝大多数正常通知走此快路径）。
   const single = cardWithElements(
     headerTitle,
-    taskLabel,
+    workerTitle,
     theme,
     wrapPageElements(elements, wrapMultiple),
+    metrics,
   );
   if (jsonBytes(single) <= CARD_BYTE_LIMIT) return [single];
 
   const numberedTitle = headerTitle === undefined ? undefined : `${headerTitle}（999/999）`;
   const shellBytes = jsonBytes(
-    cardWithElements(numberedTitle, taskLabel, theme, wrapMultiple ? [masterPanelOf([])] : []),
+    cardWithElements(
+      numberedTitle,
+      workerTitle,
+      theme,
+      wrapMultiple ? [masterPanelOf([])] : [],
+      metrics,
+    ),
   );
   const normalized = elements.flatMap((element) =>
     shellBytes + jsonBytes(element) <= CARD_BYTE_LIMIT
@@ -334,9 +374,10 @@ function paginateElements(
       jsonBytes(
         cardWithElements(
           numberedTitle,
-          taskLabel,
+          workerTitle,
           theme,
           wrapPageElements(candidate, wrapMultiple),
+          metrics,
         ),
       ) > CARD_BYTE_LIMIT
     ) {
@@ -355,22 +396,23 @@ function paginateElements(
         : pages.length === 1
           ? headerTitle
           : `${headerTitle}（${index + 1}/${pages.length}）`,
-      taskLabel,
+      workerTitle,
       theme,
       wrapPageElements(pageElements, wrapMultiple),
+      index === pages.length - 1 ? metrics : undefined,
     ),
   );
 }
 
 /**
  * 生成通知卡片；内容超过单张上限时在块/段落边界拆成多张，有标题时附序号。
- * @param input - 可选总结句、完整 Markdown、可选语义状态与任务信息。
+ * @param input - 可选总结句、完整 Markdown、可选语义状态、Worker 元信息与运行指标。
  * @returns 按发送顺序排列的卡片对象，每张编码后不超过 CARD_BYTE_LIMIT。
  */
 export function buildCards(input: CardInput): Record<string, unknown>[] {
   const baseTheme = STATUS_THEMES[input.status ?? 'info'];
   const theme: StatusTheme =
-    input.taskArchived === true
+    input.workerArchived === true
       ? {
           ...baseTheme,
           template: 'grey',
@@ -393,7 +435,7 @@ export function buildCards(input: CardInput): Record<string, unknown>[] {
   // plain 模式（超长文本兜底）：正文按段落原样铺开，不做折叠切片。
   if (plain) {
     const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: input.markdown }];
-    return paginateElements(headerTitle, input.taskLabel, theme, elements, false);
+    return paginateElements(headerTitle, input.workerTitle, theme, elements, false, input.metrics);
   }
 
   // 极简卡片模式：正文按最高级标题平铺拆抽屉且默认收起；≥2 节时外包一层默认展开的「全部内容」总折叠面板。
@@ -409,5 +451,5 @@ export function buildCards(input: CardInput): Record<string, unknown>[] {
     elements.push({ tag: 'markdown', content: '' });
   }
 
-  return paginateElements(headerTitle, input.taskLabel, theme, elements, true);
+  return paginateElements(headerTitle, input.workerTitle, theme, elements, true, input.metrics);
 }

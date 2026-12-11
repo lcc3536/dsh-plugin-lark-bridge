@@ -757,7 +757,7 @@ describe('System E2E: Dispatch + Worker + Managed + Report + Archive + Auto-Rest
       title: string;
       prompted: boolean;
     };
-    expect(created.workerId).toMatch(/^task-\d{14}-[0-9a-f]{4}$/);
+    expect(created.workerId).toMatch(/^worker-\d{14}-[0-9a-f]{4}$/);
     expect(created.sessionId).toBe('sess-worker-1');
     expect(created.agentPreset).toBe('worker-default');
     expect(created.prompted).toBe(true);
@@ -964,6 +964,8 @@ describe('System E2E: Dispatch + Worker + Managed + Report + Archive + Auto-Rest
     expect(sendRes).toEqual({
       workerId: created.workerId,
       sessionId: created.sessionId,
+      title: 'Implement OAuth Flow',
+      workspaceId: 'ws-app',
       delivered: true,
     });
     expect(workerAgent.steered).toHaveLength(2);
@@ -1138,6 +1140,8 @@ describe('System E2E: Dispatch + Worker + Managed + Report + Archive + Auto-Rest
     expect(resumeRes).toEqual({
       workerId: created.workerId,
       sessionId: created.sessionId,
+      title: 'Implement OAuth + PKCE',
+      workspaceId: 'ws-app',
       delivered: true,
       restored: true,
     });
@@ -1470,7 +1474,7 @@ describe('System E2E: Dispatch + Worker + Managed + Report + Archive + Auto-Rest
       { title: 'Fallback Worker', prompt: 'Do work', workspace_id: 'ws-app' },
       dispatchId,
     )) as { workerId: string; sessionId: string };
-    expect(fallbackWorker.workerId).toMatch(/^task-/);
+    expect(fallbackWorker.workerId).toMatch(/^worker-/);
     expect(sys.logs.some((l) => l.level === 'warn')).toBe(true);
 
     // 显式指定非法模型 -> 立即抛错
@@ -1606,9 +1610,9 @@ describe('System E2E: Dispatch + Worker + Managed + Report + Archive + Auto-Rest
     expect(() => idTimestamp(new Date(Number.NaN))).toThrow('valid date');
     let hexCalls = 0;
     const collidingTaskId = createTaskId(fixedDate, () => (hexCalls++ === 0 ? 'abcd' : 'abce'));
-    expect(collidingTaskId).toBe('task-20261211083045-abcd');
+    expect(collidingTaskId).toBe('worker-20261211083045-abcd');
     const secondTaskId = createTaskId(fixedDate, () => (hexCalls++ < 3 ? 'abcd' : 'abcf'));
-    expect(secondTaskId).toBe('task-20261211083045-abcf');
+    expect(secondTaskId).toBe('worker-20261211083045-abcf');
     expect(() => createReportId(fixedDate, () => 'BAD')).toThrow('lowercase hexadecimal');
 
     // bridge.ts
@@ -1643,7 +1647,7 @@ describe('System E2E: Dispatch + Worker + Managed + Report + Archive + Auto-Rest
       cwd: notesRoot,
       message: { text: 'hello' },
     });
-    expect(recovered.taskId).toMatch(/^task-/);
+    expect(recovered.taskId).toMatch(/^worker-/);
     expect(await store.readArchivedTaskById('invalid-id')).toBeUndefined();
 
     // task-log.ts：超长截断 + 重复去重 + 结束后丢弃

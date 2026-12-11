@@ -12,12 +12,14 @@ import { toHostWorkspacePath } from './workspace-path.ts';
 /** 安全的单段 taskId 格式，阻止路径穿越。 */
 const SAFE_TASK_ID = /^[A-Za-z0-9._-]+$/;
 
-/** 解析出的任务。 */
+/** 解析出的 Worker。 */
 export interface ResolvedTask {
   readonly id: string;
   readonly title: string;
   readonly sessionId: string;
-  /** 触发该任务的私聊根消息 message_id（用于 P2P Thread 长期挂载）。 */
+  /** Worker 所属工作区标识（如可用）。 */
+  readonly workspaceId?: string;
+  /** 触发该 Worker 的私聊根消息 message_id（用于 P2P Thread 长期挂载）。 */
   readonly rootMessageId?: string;
   /** 飞书 P2P Thread 标识（omt_xxx）。 */
   readonly threadId?: string;
@@ -52,6 +54,9 @@ export async function readActiveTasks(home?: string): Promise<ActiveTasksSnapsho
       id: task.id,
       title: task.title,
       sessionId: task.sessionId,
+      ...(typeof task.workspaceId === 'string' && task.workspaceId !== ''
+        ? { workspaceId: task.workspaceId }
+        : {}),
       ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
       ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
     })),
@@ -87,6 +92,10 @@ async function readArchivedTask(
   ) {
     return undefined;
   }
+  const workspaceId =
+    typeof record.workspaceId === 'string' && record.workspaceId.trim() !== ''
+      ? record.workspaceId.trim()
+      : undefined;
   const rootMessageId =
     typeof record.rootMessageId === 'string' && record.rootMessageId.trim() !== ''
       ? record.rootMessageId.trim()
@@ -99,6 +108,7 @@ async function readArchivedTask(
     id: record.id,
     title: record.title,
     sessionId: record.sessionId,
+    ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(rootMessageId === undefined ? {} : { rootMessageId }),
     ...(threadId === undefined ? {} : { threadId }),
     archived: true,
@@ -106,21 +116,21 @@ async function readArchivedTask(
 }
 
 /**
- * 按 task_id 查找任务：先查活跃台账，未命中时回退查归档目录 `archive/<taskId>/task.json`。
- * @param taskId - 任务标识。
+ * 按 worker_id 查找 Worker：先查活跃台账，未命中时回退查归档目录 `archive/<workerId>/task.json`。
+ * @param taskId - Worker 标识。
  * @param home - 状态目录根，缺省取 `DSH_HOME`。
- * @returns 任务标识、标题、任务会话标识与归档标记。
+ * @returns Worker 标识、标题、会话标识与归档标记。
  * @throws BridgeError `task-ledger-unavailable`（工作区或台账不可读）或 `task-not-found`。
  */
 export async function resolveTask(taskId: string, home?: string): Promise<ResolvedTask> {
   const state = await readBridgeState(home);
   if (state.workspaceRoot === null) {
-    throw new BridgeError('task-ledger-unavailable', '尚未配置调度工作区，无法查找任务');
+    throw new BridgeError('task-ledger-unavailable', '尚未配置调度工作区，无法查找 Worker');
   }
   const hostRoot = toHostWorkspacePath(state.workspaceRoot);
   const ledger = await readTaskState(hostRoot);
   if (ledger.invalid === true) {
-    throw new BridgeError('task-ledger-unavailable', '任务台账校验失败，无法查找任务');
+    throw new BridgeError('task-ledger-unavailable', 'Worker 台账校验失败，无法查找 Worker');
   }
   const task = ledger.tasks.find((item) => item.id === taskId);
   if (task !== undefined) {
@@ -128,13 +138,16 @@ export async function resolveTask(taskId: string, home?: string): Promise<Resolv
       id: task.id,
       title: task.title,
       sessionId: task.sessionId,
+      ...(typeof task.workspaceId === 'string' && task.workspaceId !== ''
+        ? { workspaceId: task.workspaceId }
+        : {}),
       ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
       ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
     };
   }
   const archived = await readArchivedTask(hostRoot, taskId);
   if (archived !== undefined) return archived;
-  throw new BridgeError('task-not-found', `任务不存在或已结束：${taskId}`);
+  throw new BridgeError('task-not-found', `Worker 不存在或已结束：${taskId}`);
 }
 
 /** 按飞书 P2P Thread 的 thread_id / root_id 查找任务：先查活跃台账，未命中再查归档目录。 */

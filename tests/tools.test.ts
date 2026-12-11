@@ -353,7 +353,7 @@ describe('sendNotification 超长文本模式', () => {
     expect(card.header.title.content.includes('\n')).toBe(false);
   });
 
-  it('带 task_id 的显式 text 超长正文把任务名放在底部灰色小字，首行仍在正文内', async () => {
+  it('带 worker_id 的显式 text 超长正文不再重复输出 task-1 脚注，首行仍在正文内', async () => {
     const resolveTask = async () => TASK;
     const markdown = `## 长报告\n\n${'内容'.repeat(10_000)}`;
     const { calls, result } = send(
@@ -366,15 +366,11 @@ describe('sendNotification 超长文本模式', () => {
     await result;
     const card = JSON.parse(calls[0]?.options.input ?? '{}');
     expect(card.header).toBeUndefined();
-    expect(card.body.elements).toHaveLength(2);
+    expect(card.body.elements).toHaveLength(1);
     expect((card.body.elements[0] as { content: string }).content.startsWith('## 长报告')).toBe(
       true,
     );
-    expect(card.body.elements[1]).toEqual({
-      tag: 'markdown',
-      content: "<font color='grey'>修复登录 (task-1)</font>",
-      text_size: 'notation',
-    });
+    expect(card.config.summary.content).toBe('修复登录');
   });
 
   it('带 reply_to 的超长正文用回复接口发首张卡片', async () => {
@@ -408,7 +404,7 @@ describe('sendNotification 任务关联', () => {
     return TASK;
   };
 
-  it('文本模式在首行补写「名称 (id)」并返回任务会话标识与任务名称', async () => {
+  it('文本模式不再在首行冗余补写「名称 (id)」，并返回 Worker 会话标识与名称', async () => {
     const { result, calls } = send(
       '进度 80%',
       'ou_1',
@@ -422,10 +418,10 @@ describe('sendNotification 任务关联', () => {
       taskSessionId: 'session-task-1',
       taskTitle: '修复登录',
     });
-    expect(calls[0]?.options.input).toBe('修复登录 (task-1)\n\n进度 80%');
+    expect(calls[0]?.options.input).toBe('进度 80%');
   });
 
-  it('卡片模式把任务名放在底部灰色小字，归档任务独占灰色终态与单个「已结束」胶囊', async () => {
+  it('卡片模式归档 Worker 独占灰色终态与单个「已结束」胶囊，预览仅用纯 Worker 名', async () => {
     const archivedResolver = async () => ({ ...TASK, archived: true });
     const { calls, result } = send(
       '正文',
@@ -449,17 +445,13 @@ describe('sendNotification 任务关联', () => {
         color: 'neutral',
       },
     ]);
-    expect(card.config.summary.content).toBe('[已结束] 修复登录已完成 · 修复登录 (task-1)');
+    expect(card.config.summary.content).toBe('[已结束] 修复登录已完成 · 修复登录');
+    expect(card.body.elements).toHaveLength(1);
     expect(card.body.elements[0]).toMatchObject({
       tag: 'collapsible_panel',
       expanded: false,
       header: { title: { content: '查看详情' } },
       elements: [{ tag: 'markdown', content: '正文' }],
-    });
-    expect(card.body.elements[1]).toEqual({
-      tag: 'markdown',
-      content: "<font color='grey'>修复登录 (task-1)</font>",
-      text_size: 'notation',
     });
   });
 

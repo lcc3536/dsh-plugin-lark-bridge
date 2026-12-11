@@ -96,7 +96,7 @@ describe('lark-super-agent notes', { timeout: 30000 }, () => {
       cwd: '/work/a',
       message: { text: ' 开始 ', messageId: 'message-1' },
     });
-    expect(taskId).toMatch(/^task-\d{14}-[0-9a-f]{4}$/);
+    expect(taskId).toMatch(/^worker-\d{14}-[0-9a-f]{4}$/);
 
     const state = await readTaskState(root);
     expect(state.version).toBe(2);

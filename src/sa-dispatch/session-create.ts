@@ -299,6 +299,8 @@ export function buildWorkerCreateTool(deps: WorkerCreateDeps): ToolDefinition {
       return {
         workerId,
         sessionId: created.sessionId,
+        workspaceId,
+        ...(selection === undefined ? {} : { model: selection.model }),
         ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
         title: sessionTitle,
         prompted,

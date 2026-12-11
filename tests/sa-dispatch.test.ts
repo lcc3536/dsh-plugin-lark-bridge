@@ -242,7 +242,13 @@ describe('worker_send', () => {
       addMessage: { text: '继续补充单测', messageId: 'om_2' },
     });
     expect(host.steer).toHaveBeenCalledTimes(1);
-    expect(res).toEqual({ workerId: 'task-1', sessionId: 'sess-worker-1', delivered: true });
+    expect(res).toEqual({
+      workerId: 'task-1',
+      sessionId: 'sess-worker-1',
+      title: '重构调度',
+      workspaceId: 'ws-general',
+      delivered: true,
+    });
 
     await expect(def.execute({ worker_id: '', text: 'hi' }, host.exec)).rejects.toThrow(
       ToolArgsError,

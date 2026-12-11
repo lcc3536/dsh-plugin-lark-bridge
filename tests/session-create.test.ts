@@ -123,6 +123,7 @@ describe('worker_create 契约与主流程', () => {
     expect(result).toEqual({
       workerId: 'task-1',
       sessionId: 'sess-1',
+      workspaceId: 'ws-general',
       agentPreset: 'default',
       title: '排查日志（规范）',
       prompted: true,

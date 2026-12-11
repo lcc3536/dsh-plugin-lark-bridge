@@ -1,7 +1,13 @@
 // 卡片构造测试：极简 6 态顶栏、无 summary 规则、底部 taskLabel、统一折叠抽屉、体积上限与分卡序号。
 import { describe, expect, it } from 'vitest';
 
-import { buildCards, CARD_BYTE_LIMIT, MASTER_PANEL_TITLE, titleLine } from '../src/notify-card.ts';
+import {
+  buildCards,
+  CARD_BYTE_LIMIT,
+  EXECUTION_DETAILS_PANEL_TITLE,
+  MASTER_PANEL_TITLE,
+  titleLine,
+} from '../src/notify-card.ts';
 
 const bytes = (card: unknown) => Buffer.byteLength(JSON.stringify(card), 'utf8');
 
@@ -43,7 +49,7 @@ describe('buildCards', () => {
     expect((pureInfo.config as { summary?: { content: string } }).summary?.content).toBe('通知');
 
     const doneNoSummary = firstCard(
-      buildCards({ markdown: '改动详情', status: 'done', taskLabel: '重构 (task-1)' }),
+      buildCards({ markdown: '改动详情', status: 'done', workerTitle: '重构' }),
     );
     expect(doneNoSummary.header).toMatchObject({
       title: { tag: 'plain_text', content: '已完成' },
@@ -53,11 +59,11 @@ describe('buildCards', () => {
       ],
     });
     expect((doneNoSummary.config as { summary?: { content: string } }).summary?.content).toBe(
-      '[已完成] · 重构 (task-1)',
+      '[已完成] · 重构',
     );
 
     const archivedNoSummary = firstCard(
-      buildCards({ markdown: '收尾说明', taskLabel: '旧任务 (task-2)', taskArchived: true }),
+      buildCards({ markdown: '收尾说明', workerTitle: '旧 Worker', workerArchived: true }),
     );
     expect(archivedNoSummary.header).toMatchObject({
       title: { tag: 'plain_text', content: '已结束' },
@@ -67,7 +73,7 @@ describe('buildCards', () => {
       ],
     });
     expect((archivedNoSummary.config as { summary?: { content: string } }).summary?.content).toBe(
-      '[已结束] · 旧任务 (task-2)',
+      '[已结束] · 旧 Worker',
     );
   });
 
@@ -77,7 +83,7 @@ describe('buildCards', () => {
         summary: '登录重构完成',
         markdown: 'ok',
         status: 'done',
-        taskLabel: '重构 (task-1)',
+        workerTitle: '重构',
       }),
     );
     expect(done.header).toMatchObject({
@@ -88,7 +94,7 @@ describe('buildCards', () => {
       ],
     });
     expect((done.config as { summary?: { content: string } }).summary?.content).toBe(
-      '[已完成] 登录重构完成 · 重构 (task-1)',
+      '[已完成] 登录重构完成 · 重构',
     );
 
     const progress = firstCard(
@@ -130,33 +136,64 @@ describe('buildCards', () => {
     expect((info.header as { text_tag_list?: unknown }).text_tag_list).toBeUndefined();
   });
 
-  it('taskLabel 放在卡片底部灰色小字行且不再使用 header.subtitle', () => {
-    const withTask = firstCard(
-      buildCards({ summary: '任务已归档', markdown: '全部完成', taskLabel: '优化卡片 (task-1)' }),
+  it('metrics 渲染在卡片底部：极简灰字脚注、异常高亮行与默认收起的「执行详情」抽屉', () => {
+    const withMetrics = firstCard(
+      buildCards({
+        summary: '任务已归档',
+        markdown: '全部完成',
+        workerTitle: '优化卡片',
+        metrics: {
+          primaryLine: 'gemini-4-neon · 18.4k/1.2k · 86% cache · ¥0.30 · 14.2s',
+          workerLine:
+            'worker-20261211184000-a1b2 · 第 3 轮 · 6 steps · ctx 34% · 累计 ¥1.12 · 待命',
+          anomalies: ['⚡ 本轮已触发上下文压缩'],
+          detailsMarkdown: '- **耗时拆解**：LLM 9.8s · Tool 4.4s',
+        },
+      }),
     );
-    expect((withTask.header as { subtitle?: unknown }).subtitle).toBeUndefined();
-    const elements = (withTask.body as { elements: Array<Record<string, unknown>> }).elements;
-    expect(elements[elements.length - 1]).toEqual({
+    expect((withMetrics.header as { subtitle?: unknown }).subtitle).toBeUndefined();
+    const elements = (withMetrics.body as { elements: Array<Record<string, unknown>> }).elements;
+    expect(elements).toHaveLength(5);
+    expect(elements[1]).toEqual({ tag: 'hr' });
+    expect(elements[2]).toEqual({
       tag: 'markdown',
-      content: "<font color='grey'>优化卡片 (task-1)</font>",
+      content: "<font color='orange'>⚡ 本轮已触发上下文压缩</font>",
       text_size: 'notation',
+    });
+    expect(elements[3]).toEqual({
+      tag: 'markdown',
+      content:
+        "<font color='grey'>gemini-4-neon · 18.4k/1.2k · 86% cache · ¥0.30 · 14.2s\nworker-20261211184000-a1b2 · 第 3 轮 · 6 steps · ctx 34% · 累计 ¥1.12 · 待命</font>",
+      text_size: 'notation',
+    });
+    expect(elements[4]).toMatchObject({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: { title: { content: EXECUTION_DETAILS_PANEL_TITLE } },
+      elements: [
+        { tag: 'markdown', content: '- **耗时拆解**：LLM 9.8s · Tool 4.4s', text_size: 'notation' },
+      ],
     });
 
     const without = firstCard(buildCards({ summary: 's', markdown: 'm' }));
     expect((without.body as { elements: Array<Record<string, unknown>> }).elements).toHaveLength(1);
   });
 
-  it('多章节正文按最高级标题平铺拆成默认收起的抽屉，外层包一层默认展开的总折叠面板，taskLabel 位于最底部', () => {
+  it('多章节正文按最高级标题平铺拆成默认收起的抽屉，外层包一层默认展开的总折叠面板，metrics 位于最底部', () => {
     const card = firstCard(
       buildCards({
         summary: '优化完成',
         status: 'done',
-        taskLabel: '重构 (task-1)',
+        workerTitle: '重构',
         markdown: '导语段\n\n## 改动文件\n- a.ts\n\n## 测试结果\n全绿',
+        metrics: {
+          primaryLine: 'dispatch · gemini-4-neon · 2k/100 · ¥0.02 · 1.2s',
+          anomalies: [],
+        },
       }),
     );
     const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
-    expect(elements).toHaveLength(2);
+    expect(elements).toHaveLength(3);
     expect(elements[0]).toMatchObject({
       tag: 'collapsible_panel',
       expanded: true,
@@ -179,9 +216,10 @@ describe('buildCards', () => {
       expanded: false,
       header: { title: { content: '测试结果' } },
     });
-    expect(elements[1]).toEqual({
+    expect(elements[1]).toEqual({ tag: 'hr' });
+    expect(elements[2]).toEqual({
       tag: 'markdown',
-      content: "<font color='grey'>重构 (task-1)</font>",
+      content: "<font color='grey'>dispatch · gemini-4-neon · 2k/100 · ¥0.02 · 1.2s</font>",
       text_size: 'notation',
     });
   });
@@ -204,10 +242,15 @@ describe('buildCards', () => {
     expect(title.length).toBeLessThanOrEqual(200);
   });
 
-  it('超长内容在段落边界拆成多张，每张不超过上限，拼回后无损，标题带序号且每页底部保留任务标识', () => {
+  it('超长内容在段落边界拆成多张，每张不超过上限，拼回后无损，标题带序号且仅末页附 metrics 脚注', () => {
     const paragraphs = Array.from({ length: 80 }, (_, i) => `段落${i}：${'内容'.repeat(300)}`);
     const markdown = paragraphs.join('\n\n');
-    const cards = buildCards({ summary: '报告', markdown, taskLabel: 'T (task-1)' });
+    const cards = buildCards({
+      summary: '报告',
+      markdown,
+      workerTitle: 'T',
+      metrics: { primaryLine: 'gemini-4-neon · 10k/1k · ¥0.12 · 5.0s', anomalies: [] },
+    });
     expect(cards.length).toBeGreaterThan(1);
     for (const [index, card] of cards.entries()) {
       expect(bytes(card)).toBeLessThanOrEqual(CARD_BYTE_LIMIT);
@@ -215,11 +258,15 @@ describe('buildCards', () => {
         `报告（${index + 1}/${cards.length}）`,
       );
       const els = (card.body as { elements: Array<Record<string, unknown>> }).elements;
-      expect(els[els.length - 1]).toEqual({
-        tag: 'markdown',
-        content: "<font color='grey'>T (task-1)</font>",
-        text_size: 'notation',
-      });
+      if (index === cards.length - 1) {
+        expect(els[els.length - 1]).toEqual({
+          tag: 'markdown',
+          content: "<font color='grey'>gemini-4-neon · 10k/1k · ¥0.12 · 5.0s</font>",
+          text_size: 'notation',
+        });
+      } else {
+        expect(els).toHaveLength(1);
+      }
     }
     expect(cards.map((card) => markdownOf(card)).join('\n\n')).toBe(markdown);
     for (const card of cards) {

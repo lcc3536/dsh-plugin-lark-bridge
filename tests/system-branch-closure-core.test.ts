@@ -1133,7 +1133,7 @@ describe('6. src/notify-tasks.ts branch closure', () => {
     const archArrayDir = path.join(ws, 'archive', 'arch-array');
     mkdirSync(archArrayDir, { recursive: true });
     writeFileSync(path.join(archArrayDir, 'task.json'), '[]', 'utf8');
-    await expect(resolveTask('arch-array', home)).rejects.toThrow('任务不存在或已结束');
+    await expect(resolveTask('arch-array', home)).rejects.toThrow('Worker 不存在或已结束');
 
     const archBadFieldsDir = path.join(ws, 'archive', 'arch-bad-fields');
     mkdirSync(archBadFieldsDir, { recursive: true });
@@ -1142,6 +1142,6 @@ describe('6. src/notify-tasks.ts branch closure', () => {
       JSON.stringify({ id: 'different-id', title: 't', sessionId: 's' }),
       'utf8',
     );
-    await expect(resolveTask('arch-bad-fields', home)).rejects.toThrow('任务不存在或已结束');
+    await expect(resolveTask('arch-bad-fields', home)).rejects.toThrow('Worker 不存在或已结束');
   });
 });

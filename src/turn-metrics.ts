@@ -1,0 +1,683 @@
+/**
+ * 确定性运行指标采集与渲染器：监听 DSH `session/event`，按与 `dsh-session-stats` 相同的口径
+ * 实时折叠单轮及会话累计指标，生成飞书卡片/气泡底部的极简脚注、异常高亮与可折叠执行详情。
+ */
+import { basename } from 'node:path';
+import { formatCny, type PricingCatalog, type TokenUsageLike } from './pricing.ts';
+
+/** 单个工具调用统计。 */
+export interface ToolStatEntry {
+  readonly name: string;
+  readonly count: number;
+  readonly errors: number;
+}
+
+/** 单个工具错误汇总。 */
+export interface ToolErrorEntry {
+  readonly name: string;
+  readonly count: number;
+}
+
+/** 单轮运行指标快照（Worker 或 Dispatch 通用）。 */
+export interface TurnMetricsSnapshot {
+  readonly sessionId: string;
+  readonly role: 'worker' | 'dispatch';
+  readonly turn: number;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  /** 本轮所有步累计总输入 Token（未命中 + 缓存读 + 缓存写）。 */
+  readonly inputTokens: number;
+  readonly uncachedInputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly outputTokens: number;
+  /** 缓存命中率（0~1），`inputTokens > 0` 时存在。 */
+  readonly cacheHitRate?: number;
+  /** 本轮人民币费用（¥），模型已定价时存在。 */
+  readonly costCny?: number;
+  /** 会话累计人民币费用（¥），至少有一步已定价时存在。 */
+  readonly cumulativeCostCny?: number;
+  readonly durationMs: number;
+  readonly steps: number;
+  readonly llmMs: number;
+  /** 并发去重后的工具墙钟总耗时（毫秒）。 */
+  readonly toolMs: number;
+  readonly toolCallCount: number;
+  readonly topTools: readonly ToolStatEntry[];
+  readonly toolErrors: readonly ToolErrorEntry[];
+  readonly llmRetries: number;
+  readonly modifiedFiles: readonly string[];
+  readonly subagentCount: number;
+  /** 最新一步的总输入 Token（上下文占用分子）。 */
+  readonly contextTokens?: number;
+  /** 路由声明的上下文窗口上限（上下文占用分母）。 */
+  readonly contextWindow?: number;
+  /** 最新上下文占用百分比（0~100+）。 */
+  readonly contextPercent?: number;
+  readonly compactedThisTurn: boolean;
+  readonly compactionCount: number;
+  readonly longContextTriggered: boolean;
+  readonly endReason?: string;
+}
+
+/** Worker 身份上下文（用于丰富第 2 行脚注与执行详情）。 */
+export interface WorkerMetricsMeta {
+  readonly workerId: string;
+  readonly statusLabel: string;
+  readonly workspaceId?: string;
+  readonly sessionId?: string;
+  readonly webGuiUrl?: string;
+}
+
+/** 渲染到卡片/气泡底部的结构化指标块。 */
+export interface NotifyMetricsBlock {
+  /** 第 1 行极简主指标：`model · in/out · cache% · ¥cost · duration`。 */
+  readonly primaryLine: string;
+  /** 第 2 行 Worker 管理与节奏指标（仅关联 Worker 时提供）。 */
+  readonly workerLine?: string;
+  /** 异常高亮提示列表（平时为空，仅触发阈值/异常时出现）。 */
+  readonly anomalies: readonly string[];
+  /** 卡片底部默认收起的「执行详情」抽屉 Markdown（仅当有可展示细节时提供）。 */
+  readonly detailsMarkdown?: string;
+}
+
+interface TimeSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
+interface ActiveTurnState {
+  turn: number;
+  startTime: number;
+  endTime?: number | undefined;
+  model?: string | undefined;
+  reasoningEffort?: string | undefined;
+  stepStartTime?: number | undefined;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  costCny: number;
+  hasPricedStep: boolean;
+  steps: number;
+  llmMs: number;
+  openTools: Map<string, { name: string; startTime: number }>;
+  toolSpans: TimeSpan[];
+  toolCallCount: number;
+  toolCounts: Map<string, number>;
+  toolErrors: Map<string, number>;
+  llmRetries: number;
+  modifiedFiles: Set<string>;
+  subagentCount: number;
+  contextTokens?: number | undefined;
+  compactedThisTurn: boolean;
+  longContextTriggered: boolean;
+  endReason?: string | undefined;
+}
+
+interface SessionMetricsState {
+  turns: number;
+  cumulativeCostCny: number;
+  hasCumulativeCost: boolean;
+  compactionCount: number;
+  contextWindow?: number | undefined;
+  lastModel?: string | undefined;
+  lastReasoningEffort?: string | undefined;
+  active?: ActiveTurnState | undefined;
+  lastCompleted?: TurnMetricsSnapshot | undefined;
+}
+
+const MAX_MODIFIED_FILES = 12;
+const TOP_TOOLS_LIMIT = 3;
+const INTERNAL_NOISE_TOOLS = new Set(['send_report']);
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function positiveNum(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function nonNegNum(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function nonEmptyStr(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+}
+
+/** 合并重叠时间区间并计算并集总时长（毫秒），避免并发工具调用累加虚高。 */
+export function mergeSpansMs(spans: readonly TimeSpan[]): number {
+  if (spans.length === 0) return 0;
+  const sorted = [...spans]
+    .filter((s) => s.end > s.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  if (sorted.length === 0) return 0;
+  let total = 0;
+  let curStart = sorted[0]!.start;
+  let curEnd = sorted[0]!.end;
+  for (let i = 1; i < sorted.length; i += 1) {
+    const next = sorted[i]!;
+    if (next.start <= curEnd) {
+      if (next.end > curEnd) curEnd = next.end;
+    } else {
+      total += curEnd - curStart;
+      curStart = next.start;
+      curEnd = next.end;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
+/** 格式化 Token 数量（如 `950`、`18.4k`、`1.2M`）。 */
+export function formatTokenCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0';
+  if (count < 1_000) return String(Math.round(count));
+  if (count < 1_000_000) {
+    const k = count / 1_000;
+    return k >= 100 ? `${Math.round(k)}k` : `${k.toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  const m = count / 1_000_000;
+  return `${m.toFixed(2).replace(/\.?0+$/, '')}M`;
+}
+
+/** 格式化时长（如 `320ms`、`14.2s`、`2m 15s`）。 */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0.0s';
+  if (ms < 1_000) return `${Math.round(ms)}ms`;
+  const seconds = ms / 1_000;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const mins = Math.floor(seconds / 60);
+  const remSec = Math.round(seconds % 60);
+  return remSec === 0 ? `${mins}m` : `${mins}m${remSec}s`;
+}
+
+/** `TurnMetricsCollector` 配置选项。 */
+export interface TurnMetricsCollectorOptions {
+  readonly pricing: PricingCatalog;
+  readonly isDispatchSession: (sessionId: string) => boolean;
+  readonly now?: () => number;
+}
+
+/**
+ * 监听 DSH `session/event`，实时维护每个会话当前与最近一轮的确定性运行指标。
+ */
+export class TurnMetricsCollector {
+  private readonly pricing: PricingCatalog;
+  private readonly isDispatchSession: (sessionId: string) => boolean;
+  private readonly now: () => number;
+  private readonly sessions = new Map<string, SessionMetricsState>();
+
+  constructor(options: TurnMetricsCollectorOptions) {
+    this.pricing = options.pricing;
+    this.isDispatchSession = options.isDispatchSession;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  /** 消费一条 DSH `session/event`。 */
+  recordEvent(sessionId: string, rawEvent: unknown): void {
+    const event = asRecord(rawEvent);
+    if (event === undefined) return;
+    const type = nonEmptyStr(event['type']);
+    if (type === undefined) return;
+    const time = positiveNum(event['time']) ?? this.now();
+    const data = asRecord(event['data']);
+    const state = this.ensureSession(sessionId);
+
+    switch (type) {
+      case 'request/context': {
+        const capacity = asRecord(data?.['capacity']);
+        const cw =
+          positiveNum(data?.['contextWindow']) ??
+          positiveNum(capacity?.['contextWindow']) ??
+          positiveNum(data?.['maxContextTokens']);
+        if (cw !== undefined) state.contextWindow = cw;
+        return;
+      }
+      case 'request/header': {
+        const header = asRecord(data?.['header']);
+        const config = asRecord(header?.['config']);
+        const model = nonEmptyStr(config?.['model']);
+        const effort = nonEmptyStr(config?.['reasoningEffort']);
+        if (model !== undefined) {
+          state.lastModel = model;
+          if (state.active !== undefined && state.active.model === undefined) {
+            state.active.model = model;
+          }
+        }
+        if (effort !== undefined) {
+          state.lastReasoningEffort = effort;
+          if (state.active !== undefined) state.active.reasoningEffort = effort;
+        }
+        return;
+      }
+      case 'turn/start': {
+        const turnNum = positiveNum(data?.['turn']) ?? state.turns + 1;
+        state.turns = Math.max(state.turns, Math.floor(turnNum));
+        state.active = this.createActiveTurn(state, time);
+        return;
+      }
+      case 'step/start': {
+        const active = this.ensureActiveTurn(state, time);
+        active.stepStartTime = time;
+        return;
+      }
+      case 'assistant/attempt': {
+        const attempt = positiveNum(data?.['attempt']);
+        if (attempt !== undefined && attempt > 1) {
+          this.ensureActiveTurn(state, time).llmRetries += 1;
+        }
+        return;
+      }
+      case 'assistant/error': {
+        this.ensureActiveTurn(state, time).llmRetries += 1;
+        return;
+      }
+      case 'assistant/message': {
+        const active = this.ensureActiveTurn(state, time);
+        active.steps += 1;
+        if (active.stepStartTime !== undefined && time >= active.stepStartTime) {
+          active.llmMs += time - active.stepStartTime;
+          active.stepStartTime = undefined;
+        }
+        const message = asRecord(data?.['message']);
+        const source = asRecord(message?.['source']);
+        const model = nonEmptyStr(source?.['model']) ?? active.model ?? state.lastModel;
+        if (model !== undefined) {
+          active.model = model;
+          state.lastModel = model;
+        }
+        const usage = asRecord(data?.['usage']);
+        if (usage !== undefined) {
+          const uncached = nonNegNum(usage['inputTokens']);
+          const cacheRead = nonNegNum(usage['cacheReadTokens']);
+          const cacheWrite = nonNegNum(usage['cacheWriteTokens']);
+          const output = nonNegNum(usage['outputTokens']);
+          active.uncachedInputTokens += uncached;
+          active.cacheReadTokens += cacheRead;
+          active.cacheWriteTokens += cacheWrite;
+          active.outputTokens += output;
+          const stepPrompt = uncached + cacheRead + cacheWrite;
+          if (stepPrompt > 0) active.contextTokens = stepPrompt;
+
+          if (model !== undefined) {
+            const stepUsage: TokenUsageLike = {
+              inputTokens: uncached,
+              cacheReadTokens: cacheRead,
+              cacheWriteTokens: cacheWrite,
+              outputTokens: output,
+            };
+            const cost = this.pricing.computeStepCost(model, stepUsage);
+            if (cost !== undefined) {
+              active.costCny += cost.costCny;
+              active.hasPricedStep = true;
+              state.cumulativeCostCny += cost.costCny;
+              state.hasCumulativeCost = true;
+              if (cost.longContext) active.longContextTriggered = true;
+            }
+          }
+        }
+        return;
+      }
+      case 'tool/call': {
+        const active = this.ensureActiveTurn(state, time);
+        const callId = nonEmptyStr(data?.['callId']);
+        const name = nonEmptyStr(data?.['name']);
+        if (name === undefined) return;
+        if (callId !== undefined) active.openTools.set(callId, { name, startTime: time });
+        if (!INTERNAL_NOISE_TOOLS.has(name)) {
+          active.toolCallCount += 1;
+          active.toolCounts.set(name, (active.toolCounts.get(name) ?? 0) + 1);
+        }
+        if (name === 'subagent' || name === 'subagent_fork') {
+          active.subagentCount += 1;
+        }
+        if (
+          (name === 'edit' || name === 'write') &&
+          active.modifiedFiles.size < MAX_MODIFIED_FILES
+        ) {
+          const args = asRecord(data?.['arguments']);
+          const filePath = nonEmptyStr(args?.['file_path']);
+          if (filePath !== undefined) active.modifiedFiles.add(filePath);
+        }
+        return;
+      }
+      case 'tool/result': {
+        const active = this.ensureActiveTurn(state, time);
+        const callId = nonEmptyStr(data?.['callId']);
+        const open = callId === undefined ? undefined : active.openTools.get(callId);
+        if (callId !== undefined) active.openTools.delete(callId);
+        if (open !== undefined && time >= open.startTime) {
+          active.toolSpans.push({ start: open.startTime, end: time });
+        }
+        const isError = data?.['isError'] === true || data?.['error'] !== undefined;
+        if (isError) {
+          const toolName = open?.name ?? nonEmptyStr(data?.['name']) ?? 'tool';
+          active.toolErrors.set(toolName, (active.toolErrors.get(toolName) ?? 0) + 1);
+        }
+        return;
+      }
+      case 'compaction/end': {
+        state.compactionCount += 1;
+        if (state.active !== undefined) state.active.compactedThisTurn = true;
+        return;
+      }
+      case 'turn/end': {
+        if (state.active === undefined) return;
+        state.active.endTime = time;
+        const reason = asRecord(data?.['reason']);
+        const kind = nonEmptyStr(reason?.['kind']);
+        if (kind !== undefined) state.active.endReason = kind;
+        for (const open of state.active.openTools.values()) {
+          if (time >= open.startTime) {
+            state.active.toolSpans.push({ start: open.startTime, end: time });
+          }
+        }
+        state.active.openTools.clear();
+        state.lastCompleted = this.materialize(sessionId, state, state.active);
+        state.active = undefined;
+        return;
+      }
+    }
+  }
+
+  /** 读取指定会话的当前轮次（若进行中）或最近已完成轮次快照。 */
+  snapshot(sessionId: string): TurnMetricsSnapshot | undefined {
+    const state = this.sessions.get(sessionId);
+    if (state === undefined) return undefined;
+    if (state.active !== undefined) {
+      return this.materialize(sessionId, state, state.active);
+    }
+    return state.lastCompleted;
+  }
+
+  /** 读取指定会话已观测到的轮次数（1-based；无记录返回 0）。 */
+  turnCount(sessionId: string): number {
+    return this.sessions.get(sessionId)?.turns ?? 0;
+  }
+
+  /** 读取指定会话最新已观测模型名。 */
+  lastModel(sessionId: string): string | undefined {
+    const state = this.sessions.get(sessionId);
+    return state?.active?.model ?? state?.lastModel;
+  }
+
+  private ensureSession(sessionId: string): SessionMetricsState {
+    let state = this.sessions.get(sessionId);
+    if (state === undefined) {
+      state = {
+        turns: 0,
+        cumulativeCostCny: 0,
+        hasCumulativeCost: false,
+        compactionCount: 0,
+      };
+      this.sessions.set(sessionId, state);
+    }
+    return state;
+  }
+
+  private createActiveTurn(state: SessionMetricsState, startTime: number): ActiveTurnState {
+    return {
+      turn: Math.max(1, state.turns),
+      startTime,
+      ...(state.lastModel === undefined ? {} : { model: state.lastModel }),
+      ...(state.lastReasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: state.lastReasoningEffort }),
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      costCny: 0,
+      hasPricedStep: false,
+      steps: 0,
+      llmMs: 0,
+      openTools: new Map(),
+      toolSpans: [],
+      toolCallCount: 0,
+      toolCounts: new Map(),
+      toolErrors: new Map(),
+      llmRetries: 0,
+      modifiedFiles: new Set(),
+      subagentCount: 0,
+      compactedThisTurn: false,
+      longContextTriggered: false,
+    };
+  }
+
+  private ensureActiveTurn(state: SessionMetricsState, time: number): ActiveTurnState {
+    if (state.active === undefined) {
+      state.turns += 1;
+      state.active = this.createActiveTurn(state, time);
+    }
+    return state.active;
+  }
+
+  private materialize(
+    sessionId: string,
+    state: SessionMetricsState,
+    turn: ActiveTurnState,
+  ): TurnMetricsSnapshot {
+    const now = turn.endTime ?? this.now();
+    const durationMs = Math.max(0, now - turn.startTime);
+    const inputTokens = turn.uncachedInputTokens + turn.cacheReadTokens + turn.cacheWriteTokens;
+    const cacheHitRate = inputTokens > 0 ? turn.cacheReadTokens / inputTokens : undefined;
+    const spans: TimeSpan[] = [...turn.toolSpans];
+    for (const open of turn.openTools.values()) {
+      if (now > open.startTime) spans.push({ start: open.startTime, end: now });
+    }
+    const toolMs = mergeSpansMs(spans);
+
+    const topTools: ToolStatEntry[] = [...turn.toolCounts.entries()]
+      .map(([name, count]) => ({ name, count, errors: turn.toolErrors.get(name) ?? 0 }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+      .slice(0, TOP_TOOLS_LIMIT);
+
+    const toolErrors: ToolErrorEntry[] = [...turn.toolErrors.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+    const contextWindow = state.contextWindow;
+    const contextTokens = turn.contextTokens;
+    const contextPercent =
+      contextTokens !== undefined && contextWindow !== undefined && contextWindow > 0
+        ? Math.round((contextTokens / contextWindow) * 100)
+        : undefined;
+
+    return {
+      sessionId,
+      role: this.isDispatchSession(sessionId) ? 'dispatch' : 'worker',
+      turn: turn.turn,
+      ...(turn.model === undefined ? {} : { model: turn.model }),
+      ...(turn.reasoningEffort === undefined ? {} : { reasoningEffort: turn.reasoningEffort }),
+      inputTokens,
+      uncachedInputTokens: turn.uncachedInputTokens,
+      cacheReadTokens: turn.cacheReadTokens,
+      cacheWriteTokens: turn.cacheWriteTokens,
+      outputTokens: turn.outputTokens,
+      ...(cacheHitRate === undefined ? {} : { cacheHitRate }),
+      ...(turn.hasPricedStep ? { costCny: turn.costCny } : {}),
+      ...(state.hasCumulativeCost ? { cumulativeCostCny: state.cumulativeCostCny } : {}),
+      durationMs,
+      steps: turn.steps,
+      llmMs: turn.llmMs,
+      toolMs,
+      toolCallCount: turn.toolCallCount,
+      topTools,
+      toolErrors,
+      llmRetries: turn.llmRetries,
+      modifiedFiles: [...turn.modifiedFiles],
+      subagentCount: turn.subagentCount,
+      ...(contextTokens === undefined ? {} : { contextTokens }),
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+      ...(contextPercent === undefined ? {} : { contextPercent }),
+      compactedThisTurn: turn.compactedThisTurn,
+      compactionCount: state.compactionCount,
+      longContextTriggered: turn.longContextTriggered,
+      ...(turn.endReason === undefined ? {} : { endReason: turn.endReason }),
+    };
+  }
+}
+
+/** 检测需自动高亮的运行异常/阈值信号（无异常时返回空数组，保证零噪音）。 */
+export function detectAnomalies(snapshot: TurnMetricsSnapshot): string[] {
+  const alerts: string[] = [];
+  if (snapshot.compactedThisTurn) {
+    alerts.push('⚡ 本轮已触发上下文压缩');
+  }
+  if (snapshot.contextPercent !== undefined && snapshot.contextPercent >= 80) {
+    alerts.push(`⚠ 上下文占用 ${snapshot.contextPercent}%`);
+  }
+  if (snapshot.longContextTriggered) {
+    alerts.push('💰 已触发长上下文阶梯价');
+  }
+  if (snapshot.toolErrors.length > 0) {
+    const summary = snapshot.toolErrors.map((e) => `${e.name}×${e.count}`).join(', ');
+    alerts.push(`⚠ 工具异常：${summary}`);
+  }
+  if (snapshot.llmRetries > 0) {
+    alerts.push(`⚠ LLM 重试×${snapshot.llmRetries}`);
+  }
+  if (
+    snapshot.turn >= 2 &&
+    snapshot.cacheHitRate !== undefined &&
+    snapshot.cacheHitRate < 0.3 &&
+    snapshot.inputTokens >= 4_000
+  ) {
+    alerts.push(`⚠ 缓存命中率偏低 (${Math.round(snapshot.cacheHitRate * 100)}%)`);
+  }
+  if (snapshot.endReason !== undefined && snapshot.endReason !== 'completed') {
+    alerts.push(`⚠ 非正常结束 (${snapshot.endReason})`);
+  }
+  return alerts;
+}
+
+/** 构造卡片底部默认折叠的「执行详情」Markdown 正文。 */
+export function buildExecutionDetailsMarkdown(
+  snapshot: TurnMetricsSnapshot,
+  worker?: WorkerMetricsMeta,
+): string | undefined {
+  const lines: string[] = [];
+
+  if (snapshot.steps > 0) {
+    const timingParts: string[] = [`LLM ${formatDuration(snapshot.llmMs)}`];
+    if (snapshot.toolMs > 0 || snapshot.toolCallCount > 0) {
+      timingParts.push(`Tool ${formatDuration(snapshot.toolMs)}`);
+    }
+    const metaParts: string[] = [`${snapshot.steps} steps`];
+    if (snapshot.toolCallCount > 0) metaParts.push(`${snapshot.toolCallCount} 次工具调用`);
+    if (snapshot.subagentCount > 0) metaParts.push(`${snapshot.subagentCount} 个子代理`);
+    lines.push(`- **耗时拆解**：${timingParts.join(' · ')}（${metaParts.join('，')}）`);
+  }
+
+  if (snapshot.topTools.length > 0) {
+    const dist = snapshot.topTools
+      .map((t) =>
+        t.errors > 0 ? `${t.name}×${t.count} (${t.errors} err)` : `${t.name}×${t.count}`,
+      )
+      .join(' · ');
+    lines.push(`- **工具分布**：${dist}`);
+  }
+
+  if (snapshot.modifiedFiles.length > 0) {
+    const shown = snapshot.modifiedFiles.slice(0, 8).map((p) => `\`${basename(p)}\``);
+    const suffix =
+      snapshot.modifiedFiles.length > 8 ? ` 等 ${snapshot.modifiedFiles.length} 个文件` : '';
+    lines.push(`- **本轮改动**：${shown.join('、')}${suffix}`);
+  }
+
+  if (snapshot.contextTokens !== undefined && snapshot.contextWindow !== undefined) {
+    lines.push(
+      `- **上下文窗口**：${formatTokenCount(snapshot.contextTokens)} / ${formatTokenCount(snapshot.contextWindow)}（${snapshot.contextPercent ?? 0}%）${snapshot.compactionCount > 0 ? ` · 累计压缩 ${snapshot.compactionCount} 次` : ''}`,
+    );
+  }
+
+  const envParts: string[] = [];
+  if (worker?.workspaceId !== undefined && worker.workspaceId !== '') {
+    envParts.push(`工作区 \`${worker.workspaceId}\``);
+  }
+  if (worker?.webGuiUrl !== undefined && worker.webGuiUrl !== '') {
+    envParts.push(`[在 Web GUI 中打开](${worker.webGuiUrl})`);
+  }
+  if (envParts.length > 0) {
+    lines.push(`- **工作区与会话**：${envParts.join(' · ')}`);
+  }
+
+  return lines.length === 0 ? undefined : lines.join('\n');
+}
+
+/**
+ * 将单轮快照与可选 Worker 元数据渲染为飞书卡片/气泡底部的 `NotifyMetricsBlock`。
+ * - 纯 Dispatch 回复自动退化为单行 `dispatch · model · in/out · cache% · ¥cost · duration`；
+ * - 关联 Worker 时输出双行极简灰字 + 异常自动高亮 + 可折叠执行详情。
+ */
+export function formatMetricsBlock(
+  snapshot: TurnMetricsSnapshot,
+  worker?: WorkerMetricsMeta,
+): NotifyMetricsBlock {
+  const primaryParts: string[] = [];
+  if (worker === undefined && snapshot.role === 'dispatch') {
+    primaryParts.push('dispatch');
+  }
+  if (snapshot.model !== undefined) {
+    primaryParts.push(snapshot.model);
+  }
+  if (snapshot.inputTokens > 0 || snapshot.outputTokens > 0) {
+    primaryParts.push(
+      `${formatTokenCount(snapshot.inputTokens)}/${formatTokenCount(snapshot.outputTokens)}`,
+    );
+  }
+  if (snapshot.cacheHitRate !== undefined) {
+    primaryParts.push(`${Math.round(snapshot.cacheHitRate * 100)}% cache`);
+  }
+  if (snapshot.costCny !== undefined) {
+    primaryParts.push(formatCny(snapshot.costCny));
+  }
+  primaryParts.push(formatDuration(snapshot.durationMs));
+  const primaryLine = primaryParts.join(' · ');
+
+  let workerLine: string | undefined;
+  if (worker !== undefined) {
+    const secondParts: string[] = [worker.workerId, `第 ${snapshot.turn} 轮`];
+    if (snapshot.steps > 0) {
+      secondParts.push(`${snapshot.steps} ${snapshot.steps === 1 ? 'step' : 'steps'}`);
+    }
+    if (snapshot.contextPercent !== undefined) {
+      secondParts.push(`ctx ${snapshot.contextPercent}%`);
+    }
+    if (snapshot.cumulativeCostCny !== undefined) {
+      secondParts.push(`累计 ${formatCny(snapshot.cumulativeCostCny)}`);
+    }
+    if (worker.statusLabel !== '') {
+      secondParts.push(worker.statusLabel);
+    }
+    workerLine = secondParts.join(' · ');
+  }
+
+  const anomalies = detectAnomalies(snapshot);
+  const detailsMarkdown = buildExecutionDetailsMarkdown(snapshot, worker);
+
+  return {
+    primaryLine,
+    ...(workerLine === undefined ? {} : { workerLine }),
+    anomalies,
+    ...(detailsMarkdown === undefined ? {} : { detailsMarkdown }),
+  };
+}
+
+/** 将 `NotifyMetricsBlock` 渲染为普通气泡（`post`）末尾附加文本。 */
+export function formatMetricsForBubble(block: NotifyMetricsBlock): string {
+  const lines: string[] = [];
+  if (block.anomalies.length > 0) {
+    lines.push(block.anomalies.join(' · '));
+  }
+  lines.push(block.primaryLine);
+  if (block.workerLine !== undefined) {
+    lines.push(block.workerLine);
+  }
+  return lines.join('\n');
+}

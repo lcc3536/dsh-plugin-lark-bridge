@@ -495,7 +495,7 @@ describe('lark-super-agent 服务', { timeout: 30000 }, () => {
       delivered: false,
       reason: 'delivery_failed: dispatch session is unavailable: offline',
     });
-    expect(result.reportPath).toMatch(/^reports\/task-.*\/report-.*\.md$/);
+    expect(result.reportPath).toMatch(/^reports\/worker-.*\/report-.*\.md$/);
     expect(await exists(join(root, 'reports'))).toBe(true);
     const [task] = (await readTaskState(root)).tasks;
     expect(task?.reportIds).toEqual([result.reportId]);

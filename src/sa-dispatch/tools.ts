@@ -245,6 +245,8 @@ export function buildWorkerSendTool(deps: {
       return {
         workerId,
         sessionId: task.sessionId,
+        title: task.title,
+        ...(task.workspaceId === undefined ? {} : { workspaceId: task.workspaceId }),
         delivered: true,
         ...(restored ? { restored: true } : {}),
       };

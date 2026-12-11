@@ -12,7 +12,7 @@ describe('lark-super-agent ids', () => {
   it('用本机时间戳与定宽随机后缀生成标识', () => {
     const date = new Date(2026, 0, 2, 3, 4, 5);
     expect(idTimestamp(date)).toBe('20260102030405');
-    expect(createTaskId(date, () => 'a1b2')).toBe('task-20260102030405-a1b2');
+    expect(createTaskId(date, () => 'a1b2')).toBe('worker-20260102030405-a1b2');
     expect(createReportId(date, () => 'a1b2c3')).toBe('report-20260102030405-a1b2c3');
   });
 
@@ -21,8 +21,8 @@ describe('lark-super-agent ids', () => {
     const first = createTaskId(date, () => 'ffff');
     const values = ['ffff', '0001'];
     const second = createTaskId(date, () => values.shift() ?? '0002');
-    expect(first).toBe('task-20260102000000-ffff');
-    expect(second).toBe('task-20260102000000-0001');
+    expect(first).toBe('worker-20260102000000-ffff');
+    expect(second).toBe('worker-20260102000000-0001');
   });
 });
 

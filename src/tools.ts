@@ -15,6 +15,7 @@ import {
 import { BridgeError } from './errors.ts';
 import { buildCards, isNotifyStatus, NOTIFY_STATUSES, type NotifyStatus } from './notify-card.ts';
 import type { ResolvedTask } from './notify-tasks.ts';
+import { formatMetricsForBubble, type NotifyMetricsBlock } from './turn-metrics.ts';
 import type { Agent, ToolDefinition, ToolRunContext } from './types.ts';
 import { describeError } from './utils.ts';
 
@@ -58,6 +59,11 @@ export interface NotifyDeps {
     sessionId: string,
     reason: string,
   ) => void | Promise<void>;
+  /** 可选：确定性采集本次通知底部要展示的运行指标脚注与执行详情。 */
+  readonly resolveMetrics?: (context: {
+    readonly dispatchSessionId?: string;
+    readonly worker?: ResolvedTask;
+  }) => NotifyMetricsBlock | undefined;
 }
 
 /** 工具依赖：发送依赖加桥接会话判定。 */
@@ -101,7 +107,7 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
   worker_id: z
     .string()
     .describe(
-      '关联的 Worker id（含已归档）；插件自动在该 Worker 的 Thread 内发送并补写名称，text 中勿重复',
+      '关联的 Worker id（含已归档）；插件自动在该 Worker 的 Thread 内发送并附加运行指标脚注，text 中勿重复',
     )
     .optional(),
 });
@@ -190,9 +196,10 @@ function outgoingOf(
   mode: 'text' | 'card',
   text: string,
   summary: string | undefined,
-  taskLabel: string | undefined,
-  taskArchived: boolean | undefined,
+  workerTitle: string | undefined,
+  workerArchived: boolean | undefined,
   status: NotifyStatus | undefined,
+  metrics: NotifyMetricsBlock | undefined,
 ): Outgoing[] {
   const hasText = text.trim() !== '';
   if (!hasText) return [];
@@ -201,9 +208,10 @@ function outgoingOf(
       ...(title === undefined ? {} : { summary: title }),
       markdown: text,
       ...(status === undefined ? {} : { status }),
-      ...(taskLabel === undefined ? {} : { taskLabel }),
-      ...(taskArchived === true ? { taskArchived: true } : {}),
+      ...(workerTitle === undefined ? {} : { workerTitle }),
+      ...(workerArchived === true ? { workerArchived: true } : {}),
       ...(plain ? { plain: true } : {}),
+      ...(metrics === undefined ? {} : { metrics }),
     }).map((card) => ({
       type: 'interactive',
       body: JSON.stringify(card),
@@ -212,18 +220,21 @@ function outgoingOf(
   if (mode === 'card') {
     return cardOf(summary, false);
   }
-  const full = taskLabel === undefined ? text : `${taskLabel}\n\n${text}`;
+  const footer = metrics === undefined ? '' : formatMetricsForBubble(metrics);
+  const full = footer === '' ? text : `${text}\n\n${footer}`;
   if (full.length > MAX_MESSAGE_CHARS) return cardOf(summary, true);
   return [{ type: 'post', body: full }];
 }
 
-/** 解析 task_id；失败返回统一的错误结果。 */
+/** 解析 worker_id；失败返回统一的错误结果。 */
 async function resolveTaskOrFail(
   deps: NotifyDeps,
   taskId: string,
 ): Promise<{ task?: ResolvedTask; error?: NotifyResult }> {
   if (deps.resolveTask === undefined) {
-    return { error: failure('task-ledger-unavailable', '任务台账不可用，无法按 task_id 发送') };
+    return {
+      error: failure('task-ledger-unavailable', 'Worker 台账不可用，无法按 worker_id 发送'),
+    };
   }
   try {
     return { task: await deps.resolveTask(taskId) };
@@ -235,15 +246,17 @@ async function resolveTaskOrFail(
 
 /**
  * 校验参数并发送通知。
- * @param deps - 配置、CLI、用户标识与任务解析来源。
+ * @param deps - 配置、CLI、用户标识与 Worker 解析来源。
  * @param args - 工具参数。
  * @param workspace - 会话工作目录，附件按它解析；缺省用进程工作目录。
+ * @param dispatchSessionId - 可选调度会话标识，用于采集纯调度回复的运行指标。
  * @returns 发送结果；失败以结果返回，不抛异常。
  */
 export async function sendNotification(
   deps: NotifyDeps,
   args: unknown,
   workspace: string = process.cwd(),
+  dispatchSessionId?: string,
 ): Promise<NotifyResult> {
   if (typeof args !== 'object' || args === null || Array.isArray(args)) {
     return failure('invalid-args', '参数必须是对象');
@@ -312,15 +325,12 @@ export async function sendNotification(
     if (error instanceof AttachmentError) return failure(error.code, error.message);
     return failure('attachment-unavailable', describeError(error));
   }
+  const metrics = deps.resolveMetrics?.({
+    ...(dispatchSessionId === undefined ? {} : { dispatchSessionId }),
+    ...(task === undefined ? {} : { worker: task }),
+  });
   const outgoing: Outgoing[] = [
-    ...outgoingOf(
-      mode,
-      text,
-      summary.value,
-      task === undefined ? undefined : `${task.title} (${task.id})`,
-      task?.archived,
-      status,
-    ),
+    ...outgoingOf(mode, text, summary.value, task?.title, task?.archived, status, metrics),
     ...attachments.map(
       (attachment): Outgoing => ({
         type: attachment.kind,
@@ -397,7 +407,7 @@ export async function sendNotification(
         }
         return failure(
           'root-message-gone',
-          `任务根消息已被撤回或删除，已自动结束任务 ${task.id}（${base}）`,
+          `Worker 根消息已被撤回或删除，已自动结束 Worker ${task.id}（${base}）`,
         );
       }
       const code = effectiveReplyTo === undefined ? 'send-failed' : 'reply-failed';
@@ -509,8 +519,13 @@ export function buildNotifyTool(deps: NotifyToolDeps): ToolDefinition {
       if (!(await isAvailable(deps, exec.agent))) return notBridgeSession();
       try {
         const workspace = exec.agent?.session.header?.cwd ?? process.cwd();
-        const result = await sendNotification(deps, args, workspace);
         const sessionId = exec.agent?.session?.id;
+        const result = await sendNotification(
+          deps,
+          args,
+          workspace,
+          typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined,
+        );
         if (result.ok && typeof sessionId === 'string' && sessionId !== '') {
           deps.onDelivered?.(sessionId);
         }
