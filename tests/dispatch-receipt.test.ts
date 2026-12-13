@@ -44,7 +44,7 @@ describe('dispatch-receipt', () => {
       turn: 1,
       replyTo: 'om_root_1',
     });
-    expect(receiptSummaryOf(created!)).toBe('已派发 · 修复登录鉴权');
+    expect(receiptSummaryOf(created!)).toBe('已派发 · 修复登录鉴权（第 1 轮）');
     expect(receiptMetaLineOf(created!)).toBe(
       'worker-20261211184500-a1b2 · 第 1 轮 · custom · gemini-4-neon · preset:coding',
     );
@@ -55,11 +55,16 @@ describe('dispatch-receipt', () => {
       { workerId: 'worker-1', sessionId: 'sess-w1', title: '修复登录', restored: true },
       2,
       'claude-sonnet-5.5',
+      false,
+      'high',
     );
     expect(sent?.turn).toBe(3);
     expect(sent?.restored).toBe(true);
-    expect(receiptSummaryOf(sent!)).toBe('已恢复并转交 · 修复登录');
-    expect(receiptMetaLineOf(sent!)).toBe('worker-1 · 第 3 轮 · claude-sonnet-5.5 · 已恢复归档');
+    expect(sent?.reasoningEffort).toBe('high');
+    expect(receiptSummaryOf(sent!)).toBe('已恢复并转交 · 修复登录（第 3 轮）');
+    expect(receiptMetaLineOf(sent!)).toBe(
+      'worker-1 · 第 3 轮 · claude-sonnet-5.5(high) · 已恢复归档',
+    );
 
     const normalSend = extractDispatchReceipt(
       'worker_send',
@@ -67,7 +72,7 @@ describe('dispatch-receipt', () => {
       { workerId: 'worker-2', sessionId: 'sess-w2' },
       0,
     );
-    expect(receiptSummaryOf(normalSend!)).toBe('已转交');
+    expect(receiptSummaryOf(normalSend!)).toBe('已转交（第 1 轮）');
 
     // Worker 正在运行中收到 worker_send（steer 插入当前 Turn 下一步）时展示当前轮次而非 +1
     const runningSend = extractDispatchReceipt(
@@ -92,36 +97,42 @@ describe('dispatch-receipt', () => {
     expect(runningSendZero?.turn).toBe(1);
   });
 
-  it('buildDispatchReceiptCards 直接铺开展示完整 prompt 并在底部附极简元数据', () => {
+  it('buildDispatchReceiptCards 默认收起完整 prompt，使用中性灰底标题条且展开后含极简元数据', () => {
     const receipt = extractDispatchReceipt(
       'worker_create',
       { prompt: '## 步骤\n1. 读取配置\n2. 运行测试' },
       { workerId: 'worker-1', sessionId: 'sess-1', workspaceId: 'ws-a', title: '巡检' },
+      0,
+      'gemini-4-neon',
+      false,
+      'high',
     )!;
     const cards = buildDispatchReceiptCards(receipt);
     expect(cards).toHaveLength(1);
-    const body = cards[0]?.body as { elements: Array<Record<string, unknown>> };
-    expect(body.elements).toEqual([
+    expect(cards[0]?.header).toBeUndefined();
+    const body = cards[0]?.body as { padding: string; elements: Array<Record<string, unknown>> };
+    expect(body.padding).toBe('0px');
+    expect(body.elements).toHaveLength(1);
+    const panel = body.elements[0] as {
+      tag: string;
+      expanded: boolean;
+      header: { background_color: string; title: { content: string } };
+      elements: Array<{
+        tag: string;
+        columns: Array<{ padding: string; elements: Array<Record<string, unknown>> }>;
+      }>;
+    };
+    expect(panel.tag).toBe('collapsible_panel');
+    expect(panel.expanded).toBe(false);
+    expect(panel.header.background_color).toBe('grey-100');
+    expect(panel.header.title.content).toBe('**已派发 · 巡检（第 1 轮）**');
+    const inner = panel.elements[0]?.columns[0]?.elements ?? [];
+    expect(inner).toEqual([
+      { tag: 'markdown', content: '## 步骤\n1. 读取配置\n2. 运行测试' },
       {
-        tag: 'collapsible_panel',
-        expanded: true,
-        padding: '2px 0px 2px 0px',
-        header: {
-          padding: '2px 0px 2px 0px',
-          title: {
-            tag: 'markdown',
-            content: "<font color='grey'>收起 / 展开全部内容</font>",
-            text_size: 'notation',
-          },
-        },
-        elements: [
-          { tag: 'markdown', content: '## 步骤\n1. 读取配置\n2. 运行测试' },
-          {
-            tag: 'markdown',
-            content: "<font color='grey'>worker-1 · 第 1 轮 · ws-a</font>",
-            text_size: 'notation',
-          },
-        ],
+        tag: 'markdown',
+        content: "<font color='grey'>worker-1 · 第 1 轮 · ws-a · gemini-4-neon(high)</font>",
+        text_size: 'notation',
       },
     ]);
   });
@@ -164,7 +175,7 @@ describe('dispatch-receipt', () => {
     expect(argv).toContain('om_root_1');
     expect(argv).toContain('--reply-in-thread');
     expect(onCardSent).toHaveBeenCalledWith('om_receipt_1', {
-      summary: '已转交 · 排查',
+      summary: '已转交 · 排查（第 2 轮）',
       taskId: 'worker-1',
       taskTitle: '排查',
     });

@@ -99,34 +99,34 @@ describe('sendNotification', () => {
     expect(card['schema']).toBe('2.0');
     expect(card['header']).toBeUndefined();
     expect(
-      (
-        card['body'] as {
-          elements: Array<{ elements?: Array<{ content: string }> }>;
-        }
-      ).elements[0]?.elements?.[0]?.content,
-    ).toBe(body);
+      (card['body'] as { elements: Array<{ tag: string; content: string }> }).elements[0],
+    ).toEqual({ tag: 'markdown', content: body });
   });
 
   it('4 个正交字段任意组合：title / status / text / sections 均按独立语义渲染，并兼容旧 summary', async () => {
-    // 1. 仅 title + text（中性素白 default，无胶囊）
+    // 1. 仅 title + text（中性灰底可折叠标题条，无胶囊）
     const onlyTitle = send({ title: '结构化小结', text: '正文直接展开' });
     await expect(onlyTitle.result).resolves.toEqual({ ok: true, messageId: 'om_1' });
     const card1 = parseCard(onlyTitle.calls[0]);
-    expect(card1['header']).toEqual({
-      title: { tag: 'plain_text', content: '结构化小结' },
-      template: 'default',
-    });
+    expect(card1['header']).toBeUndefined();
+    const panel1 = (card1['body'] as { elements: Array<Record<string, unknown>> }).elements[0] as {
+      header: { background_color: string; title: { content: string } };
+    };
+    expect(panel1.header.background_color).toBe('grey-100');
+    expect(panel1.header.title.content).toBe('**结构化小结**');
 
-    // 2. 仅 status + text（语义变色，无重复胶囊）
+    // 2. 仅 status + text（语义变色标题条，无重复胶囊）
     const onlyStatus = send({ status: 'question', text: '请拍板 A 还是 B？' });
     await expect(onlyStatus.result).resolves.toEqual({ ok: true, messageId: 'om_1' });
     const card2 = parseCard(onlyStatus.calls[0]);
-    expect(card2['header']).toEqual({
-      title: { tag: 'plain_text', content: '待确认' },
-      template: 'orange',
-    });
+    expect(card2['header']).toBeUndefined();
+    const panel2 = (card2['body'] as { elements: Array<Record<string, unknown>> }).elements[0] as {
+      header: { background_color: string; title: { content: string } };
+    };
+    expect(panel2.header.background_color).toBe('orange-50');
+    expect(panel2.header.title.content).toBe('**待确认**');
 
-    // 3. title + status + text + sections（语义变色 + 单胶囊 + 直出正文 + 平铺无框抽屉）
+    // 3. title + status + text + sections（语义变色标题条 + 内联单胶囊 + 直出正文 + 平铺无框抽屉）
     const full = send({
       title: '完成登录重构',
       status: 'done',
@@ -138,15 +138,20 @@ describe('sendNotification', () => {
     });
     await expect(full.result).resolves.toEqual({ ok: true, messageId: 'om_1' });
     const card3 = parseCard(full.calls[0]);
-    expect((card3['header'] as { template: string; text_tag_list: unknown[] }).template).toBe(
-      'green',
-    );
-    expect((card3['header'] as { text_tag_list: unknown[] }).text_tag_list).toHaveLength(1);
+    expect(card3['header']).toBeUndefined();
     const rootElements3 = (card3['body'] as { elements: Array<Record<string, unknown>> }).elements;
     expect(rootElements3).toHaveLength(1);
-    expect(rootElements3[0]?.['tag']).toBe('collapsible_panel');
-    expect(rootElements3[0]?.['expanded']).toBe(true);
-    const elements3 = rootElements3[0]?.['elements'] as Array<Record<string, unknown>>;
+    const panel3 = rootElements3[0] as {
+      tag: string;
+      expanded: boolean;
+      header: { background_color: string; title: { content: string } };
+      elements: Array<{ columns: Array<{ elements: Array<Record<string, unknown>> }> }>;
+    };
+    expect(panel3.tag).toBe('collapsible_panel');
+    expect(panel3.expanded).toBe(true);
+    expect(panel3.header.background_color).toBe('green-50');
+    expect(panel3.header.title.content).toContain("<text_tag color='green'>已完成</text_tag>");
+    const elements3 = panel3.elements[0]?.columns[0]?.elements ?? [];
     expect(elements3).toHaveLength(3);
     expect(elements3[0]).toEqual({ tag: 'markdown', content: '已修复鉴权竞态并通过全部单测。' });
     expect(elements3[1]?.['tag']).toBe('collapsible_panel');
@@ -161,7 +166,10 @@ describe('sendNotification', () => {
     });
     await expect(sectionsOnly.result).resolves.toEqual({ ok: true, messageId: 'om_1' });
     const card4 = parseCard(sectionsOnly.calls[0]);
-    expect((card4['header'] as { title: { content: string } }).title.content).toBe('兼容旧标题');
+    const panel4 = (card4['body'] as { elements: Array<Record<string, unknown>> }).elements[0] as {
+      header: { title: { content: string } };
+    };
+    expect(panel4.header.title.content).toBe('**兼容旧标题**');
   });
 
   it('校验非法参数：空调用、非法 text/title/summary/status/sections/reply_to/reply_in_thread 均拒发', async () => {
@@ -338,7 +346,13 @@ describe('sendNotification', () => {
       taskTitle: '历史重构',
     });
     const archivedCard = parseCard(archivedRes.calls[0]);
-    expect((archivedCard['header'] as { template: string }).template).toBe('grey');
+    expect(archivedCard['header']).toBeUndefined();
+    const archivedPanel = (archivedCard['body'] as { elements: Array<Record<string, unknown>> })
+      .elements[0] as { header: { background_color: string; title: { content: string } } };
+    expect(archivedPanel.header.background_color).toBe('grey-100');
+    expect(archivedPanel.header.title.content).toContain(
+      "<text_tag color='neutral'>已结束</text_tag>",
+    );
     expect(archivedRes.calls[0]?.argv).toContain('--reply-in-thread');
 
     const onRootMessageGone = vi.fn();
@@ -458,9 +472,13 @@ describe('sendNotification', () => {
 
     const titleOnlyRun = send({ title: '构建已完成', status: 'done' }, 'ou_1');
     await expect(titleOnlyRun.result).resolves.toMatchObject({ ok: true });
-    expect(JSON.parse(titleOnlyRun.calls[0]?.input ?? '{}')).toMatchObject({
-      header: { title: { content: '构建已完成' }, template: 'green' },
-    });
+    const titleOnlyCard = JSON.parse(titleOnlyRun.calls[0]?.input ?? '{}') as {
+      body: {
+        elements: Array<{ header: { background_color: string; title: { content: string } } }>;
+      };
+    };
+    expect(titleOnlyCard.body.elements[0]?.header.background_color).toBe('green-50');
+    expect(titleOnlyCard.body.elements[0]?.header.title.content).toContain('构建已完成');
   });
 });
 

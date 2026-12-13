@@ -6,7 +6,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BridgeError } from './errors.ts';
 import { readBridgeState } from './lark-super-agent/bridge.ts';
-import { readTaskState } from './lark-super-agent/notes.ts';
+import { readArchiveThreadIndex, readTaskState } from './lark-super-agent/notes.ts';
 import { toHostWorkspacePath } from './workspace-path.ts';
 
 /** 安全的单段 taskId 格式，阻止路径穿越。 */
@@ -23,6 +23,14 @@ export interface ResolvedTask {
   readonly rootMessageId?: string;
   /** 飞书 P2P Thread 标识（omt_xxx）。 */
   readonly threadId?: string;
+  /** 累计执行轮次（跨重启/唤醒保留）。 */
+  readonly turns?: number;
+  /** 累计估算花费（人民币元，跨重启/唤醒保留）。 */
+  readonly cumulativeCostCny?: number;
+  /** 最近一次使用的模型标识（跨重启/唤醒保留）。 */
+  readonly lastModel?: string;
+  /** 最近一次使用的推理级别（跨重启/唤醒保留）。 */
+  readonly lastReasoningEffort?: string;
   /** 仅当从归档目录 `archive/<taskId>/task.json` 命中时为 true。 */
   readonly archived?: boolean;
 }
@@ -59,6 +67,14 @@ export async function readActiveTasks(home?: string): Promise<ActiveTasksSnapsho
         : {}),
       ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
       ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
+      ...(task.turns === undefined ? {} : { turns: task.turns }),
+      ...(task.cumulativeCostCny === undefined
+        ? {}
+        : { cumulativeCostCny: task.cumulativeCostCny }),
+      ...(task.lastModel === undefined ? {} : { lastModel: task.lastModel }),
+      ...(task.lastReasoningEffort === undefined
+        ? {}
+        : { lastReasoningEffort: task.lastReasoningEffort }),
     })),
   };
 }
@@ -104,6 +120,24 @@ async function readArchivedTask(
     typeof record.threadId === 'string' && record.threadId.trim() !== ''
       ? record.threadId.trim()
       : undefined;
+  const turns =
+    typeof record.turns === 'number' && Number.isInteger(record.turns) && record.turns >= 0
+      ? record.turns
+      : undefined;
+  const cumulativeCostCny =
+    typeof record.cumulativeCostCny === 'number' &&
+    Number.isFinite(record.cumulativeCostCny) &&
+    record.cumulativeCostCny >= 0
+      ? record.cumulativeCostCny
+      : undefined;
+  const lastModel =
+    typeof record.lastModel === 'string' && record.lastModel.trim() !== ''
+      ? record.lastModel.trim()
+      : undefined;
+  const lastReasoningEffort =
+    typeof record.lastReasoningEffort === 'string' && record.lastReasoningEffort.trim() !== ''
+      ? record.lastReasoningEffort.trim()
+      : undefined;
   return {
     id: record.id,
     title: record.title,
@@ -111,6 +145,10 @@ async function readArchivedTask(
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(rootMessageId === undefined ? {} : { rootMessageId }),
     ...(threadId === undefined ? {} : { threadId }),
+    ...(turns === undefined ? {} : { turns }),
+    ...(cumulativeCostCny === undefined ? {} : { cumulativeCostCny }),
+    ...(lastModel === undefined ? {} : { lastModel }),
+    ...(lastReasoningEffort === undefined ? {} : { lastReasoningEffort }),
     archived: true,
   };
 }
@@ -143,6 +181,14 @@ export async function resolveTask(taskId: string, home?: string): Promise<Resolv
         : {}),
       ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
       ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
+      ...(task.turns === undefined ? {} : { turns: task.turns }),
+      ...(task.cumulativeCostCny === undefined
+        ? {}
+        : { cumulativeCostCny: task.cumulativeCostCny }),
+      ...(task.lastModel === undefined ? {} : { lastModel: task.lastModel }),
+      ...(task.lastReasoningEffort === undefined
+        ? {}
+        : { lastReasoningEffort: task.lastReasoningEffort }),
     };
   }
   const archived = await readArchivedTask(hostRoot, taskId);
@@ -180,7 +226,31 @@ export async function findTaskByThreadOrRoot(
       sessionId: active.sessionId,
       ...(active.rootMessageId === undefined ? {} : { rootMessageId: active.rootMessageId }),
       ...(active.threadId === undefined ? {} : { threadId: active.threadId }),
+      ...(active.turns === undefined ? {} : { turns: active.turns }),
+      ...(active.cumulativeCostCny === undefined
+        ? {}
+        : { cumulativeCostCny: active.cumulativeCostCny }),
+      ...(active.lastModel === undefined ? {} : { lastModel: active.lastModel }),
+      ...(active.lastReasoningEffort === undefined
+        ? {}
+        : { lastReasoningEffort: active.lastReasoningEffort }),
     };
+  }
+
+  // O(1) 索引快查：优先查 archive-thread-index.json，缺失或未命中时回退目录扫描兼容历史归档。
+  const index = await readArchiveThreadIndex(hostRoot);
+  if (index !== undefined) {
+    const candidateIds = new Set<string>();
+    if (threadId !== '' && index.byThreadId[threadId] !== undefined) {
+      candidateIds.add(index.byThreadId[threadId]);
+    }
+    if (rootId !== '' && index.byRootId[rootId] !== undefined) {
+      candidateIds.add(index.byRootId[rootId]);
+    }
+    for (const candidateId of candidateIds) {
+      const archived = await readArchivedTask(hostRoot, candidateId);
+      if (archived !== undefined && matches(archived)) return archived;
+    }
   }
 
   let names: string[];

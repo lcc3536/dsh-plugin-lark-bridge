@@ -22,12 +22,21 @@ import { createTaskId } from './ids.ts';
 
 export const TASKS_FILE = 'message-task-status.json';
 export const WORKSPACES_FILE = 'workspaces.json';
+/** 已归档任务的 Topic O(1) 查找索引文件。 */
+export const ARCHIVE_THREAD_INDEX_FILE = 'archive-thread-index.json';
 
 /** 任务日志目录名。 */
 export const TASK_LOG_DIR = 'task-logs';
 
 /** 任务结束后归档目录里的日志文件名。 */
 export const ARCHIVED_TASK_LOG = 'task-log.jsonl';
+
+/** 已归档任务的 Topic 索引（byThreadId / byRootId -> taskId）。 */
+export interface ArchiveThreadIndex {
+  version: 1;
+  byThreadId: Record<string, string>;
+  byRootId: Record<string, string>;
+}
 
 /** 未归档任务台账；`invalid` 说明磁盘内容未通过校验，按空处理。 */
 export interface TaskState {
@@ -92,8 +101,18 @@ const taskSchema = z.object({
   messages: z.array(messageSchema).min(1),
   rootMessageId: line.optional(),
   threadId: line.optional(),
+  turns: z.number().int().nonnegative().optional(),
+  cumulativeCostCny: z.number().nonnegative().optional(),
+  lastModel: line.optional(),
+  lastReasoningEffort: line.optional(),
   createdAt: time,
   updatedAt: time,
+});
+
+const archiveThreadIndexSchema = z.object({
+  version: z.literal(1),
+  byThreadId: z.record(z.string(), z.string()),
+  byRootId: z.record(z.string(), z.string()),
 });
 
 const taskStateSchema = z.object({
@@ -178,6 +197,12 @@ function normalizeTask(task: z.infer<typeof taskSchema>): Task {
     ),
     ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
     ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
+    ...(task.turns === undefined ? {} : { turns: task.turns }),
+    ...(task.cumulativeCostCny === undefined ? {} : { cumulativeCostCny: task.cumulativeCostCny }),
+    ...(task.lastModel === undefined ? {} : { lastModel: task.lastModel }),
+    ...(task.lastReasoningEffort === undefined
+      ? {}
+      : { lastReasoningEffort: task.lastReasoningEffort }),
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
   };
@@ -190,6 +215,57 @@ function archivedTaskOf(input: z.infer<typeof archivedTaskSchema>): ArchivedTask
     archivedAt: input.archivedAt,
     endReason: input.endReason,
   };
+}
+
+/** 读取已归档任务的 Topic 索引；文件缺失或格式非法时返回 undefined。 */
+export async function readArchiveThreadIndex(
+  root: string,
+): Promise<ArchiveThreadIndex | undefined> {
+  const parsed = await readJson(join(root, ARCHIVE_THREAD_INDEX_FILE));
+  if (parsed === undefined || 'invalid' in parsed) return undefined;
+  const result = archiveThreadIndexSchema.safeParse(parsed.value);
+  if (!result.success) return undefined;
+  return {
+    version: 1,
+    byThreadId: { ...result.data.byThreadId },
+    byRootId: { ...result.data.byRootId },
+  };
+}
+
+/** 构造空 Topic 归档索引。 */
+function emptyArchiveThreadIndex(): ArchiveThreadIndex {
+  return { version: 1, byThreadId: {}, byRootId: {} };
+}
+
+/** 从 archive 目录全量扫描重建 Topic 归档索引，防止索引缺失或损坏时覆盖丢失历史条目。 */
+async function rebuildArchiveThreadIndex(root: string): Promise<ArchiveThreadIndex> {
+  const index = emptyArchiveThreadIndex();
+  let entries: string[];
+  try {
+    entries = await readdir(join(root, 'archive'));
+  } catch {
+    return index;
+  }
+  entries.sort((a, b) => a.localeCompare(b));
+  for (const name of entries) {
+    if (!TASK_ID_PATTERN.test(name)) continue;
+    const parsed = await readJson(join(root, 'archive', name, 'task.json'));
+    if (parsed === undefined || 'invalid' in parsed) continue;
+    const result = archivedTaskSchema.safeParse(parsed.value);
+    if (!result.success || result.data.id !== name) continue;
+    if (result.data.threadId !== undefined) index.byThreadId[result.data.threadId] = result.data.id;
+    if (result.data.rootMessageId !== undefined) {
+      index.byRootId[result.data.rootMessageId] = result.data.id;
+    }
+  }
+  return index;
+}
+
+/** 读取现有归档索引；文件缺失或损坏时自动从 archive 目录重建，避免覆盖清空历史记录。 */
+async function loadOrRebuildArchiveThreadIndex(root: string): Promise<ArchiveThreadIndex> {
+  const existing = await readArchiveThreadIndex(root);
+  if (existing !== undefined) return existing;
+  return rebuildArchiveThreadIndex(root);
 }
 
 /** 读取并校验未归档任务；文件缺失、格式不符或标识重复时按空台账处理。 */
@@ -342,13 +418,17 @@ export class NotesStore {
     });
   }
 
-  /** 修改未结束任务的状态、标题、消息或话题标识。 */
+  /** 修改未结束任务的状态、标题、消息、话题标识或累计遥测。 */
   async updateTask(input: UpdateTaskInput): Promise<{ taskId: string; status: TaskStatus }> {
     if (
       input.status === undefined &&
       input.addMessage === undefined &&
       input.title === undefined &&
-      input.threadId === undefined
+      input.threadId === undefined &&
+      input.turns === undefined &&
+      input.cumulativeCostCny === undefined &&
+      input.lastModel === undefined &&
+      input.lastReasoningEffort === undefined
     ) {
       throw new Error('task_update needs at least one change');
     }
@@ -366,6 +446,20 @@ export class NotesStore {
       }
       if (input.title !== undefined) task.title = validateLine(input.title, 'task title');
       if (input.threadId !== undefined) task.threadId = validateLine(input.threadId, 'thread id');
+      if (input.turns !== undefined && Number.isInteger(input.turns) && input.turns >= 0) {
+        task.turns = input.turns;
+      }
+      if (
+        input.cumulativeCostCny !== undefined &&
+        Number.isFinite(input.cumulativeCostCny) &&
+        input.cumulativeCostCny >= 0
+      ) {
+        task.cumulativeCostCny = input.cumulativeCostCny;
+      }
+      if (input.lastModel !== undefined)
+        task.lastModel = validateLine(input.lastModel, 'last model');
+      if (input.lastReasoningEffort !== undefined)
+        task.lastReasoningEffort = validateLine(input.lastReasoningEffort, 'last reasoning effort');
       const at = isoTime(this.now());
       if (input.addMessage !== undefined) task.messages.push(messageOf(input.addMessage, at));
       if (input.status !== undefined) task.status = input.status;
@@ -426,6 +520,13 @@ export class NotesStore {
       state.tasks = state.tasks.filter((item) => item.id !== task.id);
       await atomicWriteJson(join(this.root, TASKS_FILE), { version: 2, tasks: state.tasks });
       const paths = [TASKS_FILE, join('archive', task.id, 'task.json')];
+      if (task.threadId !== undefined || task.rootMessageId !== undefined) {
+        const index = await loadOrRebuildArchiveThreadIndex(this.root);
+        if (task.threadId !== undefined) index.byThreadId[task.threadId] = task.id;
+        if (task.rootMessageId !== undefined) index.byRootId[task.rootMessageId] = task.id;
+        await atomicWriteJson(join(this.root, ARCHIVE_THREAD_INDEX_FILE), index);
+        paths.push(ARCHIVE_THREAD_INDEX_FILE);
+      }
       if (hasReports) paths.push(join('reports', task.id), join('archive', task.id, 'reports'));
       if (hasLog) {
         paths.push(join('archive', task.id, ARCHIVED_TASK_LOG));
@@ -528,6 +629,14 @@ export class NotesStore {
         messages: task.messages.map((message) => ({ ...message })),
         ...(task.rootMessageId === undefined ? {} : { rootMessageId: task.rootMessageId }),
         ...(task.threadId === undefined ? {} : { threadId: task.threadId }),
+        ...(task.turns === undefined ? {} : { turns: task.turns }),
+        ...(task.cumulativeCostCny === undefined
+          ? {}
+          : { cumulativeCostCny: task.cumulativeCostCny }),
+        ...(task.lastModel === undefined ? {} : { lastModel: task.lastModel }),
+        ...(task.lastReasoningEffort === undefined
+          ? {}
+          : { lastReasoningEffort: task.lastReasoningEffort }),
         createdAt: task.createdAt,
         updatedAt: isoTime(this.now()),
       });
@@ -539,6 +648,26 @@ export class NotesStore {
         ...(hasReports ? [join('reports', task.id)] : []),
         ...(logTracked ? [logFile] : []),
       ];
+      const existingIndex = await readArchiveThreadIndex(this.root);
+      if (existingIndex !== undefined) {
+        let indexChanged = false;
+        for (const [key, value] of Object.entries(existingIndex.byThreadId)) {
+          if (value === task.id) {
+            delete existingIndex.byThreadId[key];
+            indexChanged = true;
+          }
+        }
+        for (const [key, value] of Object.entries(existingIndex.byRootId)) {
+          if (value === task.id) {
+            delete existingIndex.byRootId[key];
+            indexChanged = true;
+          }
+        }
+        if (indexChanged) {
+          await atomicWriteJson(join(this.root, ARCHIVE_THREAD_INDEX_FILE), existingIndex);
+          paths.push(ARCHIVE_THREAD_INDEX_FILE);
+        }
+      }
       await commitFilesInQueue(this.root, paths, `lark-super-agent: restore ${task.id}`);
       return { taskId: task.id };
     });

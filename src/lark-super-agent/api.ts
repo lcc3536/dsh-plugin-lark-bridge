@@ -20,6 +20,7 @@ export const END_REASONS = [
   'unmanaged',
   'session_archived',
   'session_missing',
+  'idle_archived',
 ] as const;
 
 /** 任务归档的原因。 */
@@ -52,6 +53,14 @@ export interface Task {
   readonly rootMessageId?: string;
   /** 飞书 P2P Thread 标识（omt_xxx）；首次收到 Thread 内回复时回写。 */
   threadId?: string;
+  /** 累计执行轮次（跨重启/唤醒保留）。 */
+  turns?: number;
+  /** 累计估算花费（人民币元，跨重启/唤醒保留）。 */
+  cumulativeCostCny?: number;
+  /** 最近一次使用的模型标识（跨重启/唤醒保留）。 */
+  lastModel?: string;
+  /** 最近一次使用的推理级别（跨重启/唤醒保留）。 */
+  lastReasoningEffort?: string;
   readonly createdAt: string;
   updatedAt: string;
 }
@@ -83,6 +92,10 @@ export interface UpdateTaskInput {
   title?: string;
   addMessage?: { text: string; messageId?: string };
   threadId?: string;
+  turns?: number;
+  cumulativeCostCny?: number;
+  lastModel?: string;
+  lastReasoningEffort?: string;
 }
 
 /** 上报类型：进度与提问。上报不结束任务。 */
@@ -148,6 +161,8 @@ export interface RestoreSessionResult {
 export interface TakeoverReporter {
   /** 补发会话最后轮次的文本；是否上报由实现按轮次条件判定。 */
   catchUp(sessionId: string, taskId: string): Promise<void>;
+  /** 判断会话是否仍有进行中的轮次或判定链。 */
+  isBusy?(sessionId: string): boolean;
 }
 
 /** 笔记与上报服务。 */
@@ -180,7 +195,14 @@ export interface LarkSuperAgentService {
   /** 解除归档，恢复因归档结束的任务，并按需重新置顶。 */
   restoreSession(sessionId: string, options: RestoreSessionOptions): Promise<RestoreSessionResult>;
   /** 按任务标识恢复已归档任务（无论结束原因），若其会话已归档则一并解除归档。 */
-  restoreArchivedTask(taskId: string): Promise<{ taskId: string; sessionId: string }>;
+  restoreArchivedTask(
+    taskId: string,
+    options?: { readonly threadId?: string },
+  ): Promise<{ taskId: string; sessionId: string }>;
+  /** 静默归档空闲任务（先调底层安全归档，再以 idle_archived 结案，不写入归档通知）。 */
+  archiveTaskSilently?(taskId: string, sessionId: string): Promise<void>;
+  /** 判断会话当前是否处于活跃状态（运行中 Agent/子代理或挂起自动上报判定链）。 */
+  isSessionBusy?(sessionId: string): boolean;
   setWorkspaceNote(input: {
     workspaceId: string;
     summary: string;

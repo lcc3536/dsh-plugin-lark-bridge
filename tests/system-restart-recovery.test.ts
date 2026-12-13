@@ -302,10 +302,16 @@ describe('重启中断恢复端到端系统测试（发起者零误报 + 运行�
       for (const reply of sentReplies) {
         const card = JSON.parse(reply.text) as {
           schema?: string;
-          body?: { elements?: Array<{ elements?: Array<{ content?: string }> }> };
+          body?: {
+            elements?: Array<{
+              elements?: Array<{ columns?: Array<{ elements?: Array<{ content?: string }> }> }>;
+            }>;
+          };
         };
         expect(card.schema).toBe('2.0');
-        expect(card.body?.elements?.[0]?.elements?.[0]?.content).toBe(RESTART_INTERRUPTED_MESSAGE);
+        expect(card.body?.elements?.[0]?.elements?.[0]?.columns?.[0]?.elements?.[0]?.content).toBe(
+          RESTART_INTERRUPTED_MESSAGE,
+        );
       }
       expect(sentReplies.some((r) => r.messageId === 'om_root_initiator')).toBe(false);
 
@@ -444,12 +450,16 @@ describe('重启中断恢复端到端系统测试（发起者零误报 + 运行�
         ((replyCall?.[1] as { input?: string } | undefined)?.input ?? '{}') as string,
       ) as {
         schema?: string;
-        body?: { elements?: Array<{ elements?: Array<{ content?: string }> }> };
+        body?: {
+          elements?: Array<{
+            elements?: Array<{ columns?: Array<{ elements?: Array<{ content?: string }> }> }>;
+          }>;
+        };
       };
       expect(sentCard.schema).toBe('2.0');
-      expect(sentCard.body?.elements?.[0]?.elements?.[0]?.content).toBe(
-        RESTART_INTERRUPTED_MESSAGE,
-      );
+      expect(
+        sentCard.body?.elements?.[0]?.elements?.[0]?.columns?.[0]?.elements?.[0]?.content,
+      ).toBe(RESTART_INTERRUPTED_MESSAGE);
 
       const finalTasks = ledger.readLedger().tasks;
       expect(finalTasks.find((t) => t.id === 'worker-initiator')?.status).toBe('in_progress');

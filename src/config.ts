@@ -22,6 +22,8 @@ export interface Config {
   sessionEffort: Volatile<string>;
   /** 新建桥接会话的预设；缺省为 sa-dispatch，空值表示跟随宿主默认。 */
   sessionPreset: Volatile<string>;
+  /** Worker 空闲超过该小时数后自动静默归档；默认 24，设为 0 关闭。 */
+  autoArchiveIdleHours: Volatile<number>;
 }
 
 /** 配置 schema；严格键校验由 resolveConfig 完成。 */
@@ -31,6 +33,7 @@ export const Config: Schema<Config> = Schema.object({
   sessionModel: Schema.string().default('').volatile(),
   sessionEffort: Schema.string().default('').volatile(),
   sessionPreset: Schema.string().default('sa-dispatch').volatile(),
+  autoArchiveIdleHours: Schema.number().default(24).volatile(),
 }) as unknown as Schema<Config>;
 
 /** 配置项的实时取值。 */
@@ -40,6 +43,7 @@ export interface PluginConfig {
   sessionModel: string;
   sessionEffort: string;
   sessionPreset: string;
+  autoArchiveIdleHours: number;
 }
 
 /** 默认配置。 */
@@ -49,6 +53,7 @@ export const DEFAULT_CONFIG: Readonly<PluginConfig> = Object.freeze({
   sessionModel: '',
   sessionEffort: '',
   sessionPreset: 'sa-dispatch',
+  autoArchiveIdleHours: 24,
 });
 
 /** 合法的当前配置键。 */
@@ -58,6 +63,7 @@ const CONFIG_KEYS = new Set<string>([
   'sessionModel',
   'sessionEffort',
   'sessionPreset',
+  'autoArchiveIdleHours',
 ]);
 
 /** 需要校验为字符串的配置键。 */
@@ -98,6 +104,14 @@ export function resolveConfig(raw?: unknown): Readonly<PluginConfig> {
       throw new Error(`${PLUGIN_LABEL}: config ${key} must be a string`);
     }
   }
+  const rawIdleHours = input.autoArchiveIdleHours;
+  let autoArchiveIdleHours = DEFAULT_CONFIG.autoArchiveIdleHours;
+  if (rawIdleHours !== undefined && rawIdleHours !== null) {
+    if (typeof rawIdleHours !== 'number' || !Number.isFinite(rawIdleHours) || rawIdleHours < 0) {
+      throw new Error(`${PLUGIN_LABEL}: config autoArchiveIdleHours must be a non-negative number`);
+    }
+    autoArchiveIdleHours = rawIdleHours;
+  }
   const text = (key: (typeof STRING_KEYS)[number]): string => {
     const value = input[key];
     return typeof value === 'string' ? value : DEFAULT_CONFIG[key];
@@ -108,6 +122,7 @@ export function resolveConfig(raw?: unknown): Readonly<PluginConfig> {
     sessionModel: text('sessionModel'),
     sessionEffort: text('sessionEffort'),
     sessionPreset: text('sessionPreset'),
+    autoArchiveIdleHours,
   });
 }
 

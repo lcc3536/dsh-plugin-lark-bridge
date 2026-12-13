@@ -122,29 +122,34 @@ describe('Card 2.0 极简正交构卡与发卡系统集成测试', () => {
     expect(Buffer.byteLength(rawCard, 'utf8')).toBeLessThanOrEqual(CARD_BYTE_LIMIT);
     const card = JSON.parse(rawCard) as {
       schema: string;
-      header: { template: string; icon?: unknown; text_tag_list?: unknown[] };
-      body: { elements: Array<Record<string, unknown>> };
+      config: { width_mode: string };
+      header?: unknown;
+      body: { padding: string; elements: Array<Record<string, unknown>> };
     };
     expect(card.schema).toBe('2.0');
-    expect(card.header.template).toBe('green');
-    expect(card.header.icon).toBeUndefined();
-    expect(card.header.text_tag_list).toHaveLength(1);
+    expect(card.config.width_mode).toBe('fill');
+    expect(card.header).toBeUndefined();
+    expect(card.body.padding).toBe('0px');
     expect(card.body.elements.some((el) => el['tag'] === 'hr')).toBe(false);
-    // 顶层仅 1 个一键总收起面板，点击后正文 + 2 个抽屉 + 橙色异常 + 遥测详情全部收起，只剩卡片标题
+    // 顶层仅 1 个可折叠标题条面板，点击标题条直接收起正文 + 2 个抽屉 + 遥测详情（底部无额外橙色告警占幅）
     expect(card.body.elements).toHaveLength(1);
     const rootPanel = card.body.elements[0] as {
       tag?: string;
       expanded?: boolean;
       border?: unknown;
-      elements?: Array<Record<string, unknown>>;
+      header?: { background_color?: string; title?: { content?: string } };
+      elements?: Array<{ columns?: Array<{ elements?: Array<Record<string, unknown>> }> }>;
     };
     expect(rootPanel.tag).toBe('collapsible_panel');
     expect(rootPanel.expanded).toBe(true);
     expect(rootPanel.border).toBeUndefined();
-    const innerElements = rootPanel.elements ?? [];
-    expect(innerElements).toHaveLength(5);
+    expect(rootPanel.header?.background_color).toBe('green-50');
+    expect(rootPanel.header?.title?.content).toContain('完成 Card 2.0 重构');
+    expect(rootPanel.header?.title?.content).toContain("<text_tag color='green'>已完成</text_tag>");
+    const innerElements = rootPanel.elements?.[0]?.columns?.[0]?.elements ?? [];
+    expect(innerElements).toHaveLength(4);
     expect(innerElements[0]?.['tag']).toBe('markdown');
-    const detailsPanel = innerElements[4] as { elements?: Array<{ content?: string }> };
+    const detailsPanel = innerElements[3] as { elements?: Array<{ content?: string }> };
     expect(detailsPanel.elements?.[0]?.content).toContain('…（更多详情请见 Web GUI）');
 
     // CardIndex 精准落盘

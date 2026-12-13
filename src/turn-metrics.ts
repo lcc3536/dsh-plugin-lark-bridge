@@ -60,22 +60,29 @@ export interface TurnMetricsSnapshot {
   readonly endReason?: string;
 }
 
-/** Worker 身份上下文（用于丰富第 2 行脚注与执行详情）。 */
-export interface WorkerMetricsMeta {
-  readonly workerId: string;
-  readonly statusLabel: string;
+/** 会话级展示元信息（Dispatch 与 Worker 100% 同构，用于丰富第 2 行脚注与执行详情）。 */
+export interface SessionMetricsMeta {
+  /** 身份标识：Worker 填 workerId，Dispatch 填 'dispatch'（缺省按 role 推断）。 */
+  readonly label?: string;
+  /** 兼容旧字段名 workerId；label 未提供时回退使用。 */
+  readonly workerId?: string;
+  /** 可选状态标签（如 '执行中' / '待命' / '已归档'；Dispatch 可省略）。 */
+  readonly statusLabel?: string;
   readonly workspaceId?: string;
   readonly sessionId?: string;
   readonly webGuiUrl?: string;
 }
 
+/** 兼容旧类型名 WorkerMetricsMeta。 */
+export type WorkerMetricsMeta = SessionMetricsMeta;
+
 /** 渲染到卡片/气泡底部的结构化指标块。 */
 export interface NotifyMetricsBlock {
-  /** 第 1 行极简主指标：`model · in/out · cache% · ¥cost · duration`。 */
+  /** 第 1 行极简主指标：`model(effort) · in/out · cache% · ¥cost · duration`。 */
   readonly primaryLine: string;
-  /** 第 2 行 Worker 管理与节奏指标（仅关联 Worker 时提供）。 */
+  /** 第 2 行会话与累计账单指标（Dispatch 与 Worker 同构）：`<id> · 第 N 轮 · X steps · ctx Y% · 累计 ¥Z[ · 状态]`。 */
   readonly workerLine?: string;
-  /** 异常高亮提示列表（平时为空，仅触发阈值/异常时出现）。 */
+  /** 异常高亮提示列表（留作信号检测，卡片底部不再额外占位展示，细节归入执行详情）。 */
   readonly anomalies: readonly string[];
   /** 卡片底部默认收起的「执行详情」抽屉 Markdown（仅当有可展示细节时提供）。 */
   readonly detailsMarkdown?: string;
@@ -115,10 +122,21 @@ interface ActiveTurnState {
   endReason?: string | undefined;
 }
 
+/** 从任务台账或 state.json 持久化并恢复的核心遥测基线。 */
+export interface PersistedSessionMetrics {
+  readonly turns?: number;
+  readonly cumulativeCostCny?: number;
+  readonly lastModel?: string;
+  readonly lastReasoningEffort?: string;
+}
+
 interface SessionMetricsState {
   turns: number;
   cumulativeCostCny: number;
   hasCumulativeCost: boolean;
+  hydrated?: boolean | undefined;
+  /** 是否已从 DSH `turn/start` 观测到会话级权威 `data.turn` 编号。 */
+  hasExplicitTurn?: boolean | undefined;
   compactionCount: number;
   contextWindow?: number | undefined;
   lastModel?: string | undefined;
@@ -218,6 +236,99 @@ export class TurnMetricsCollector {
     this.now = options.now ?? (() => Date.now());
   }
 
+  /** 判断会话是否已从持久化台账注入过基线遥测。 */
+  isHydrated(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.hydrated === true;
+  }
+
+  /**
+   * 用持久化台账中的历史累计值回填会话基线（跨重启/唤醒保留轮次、累计花费与最近模型）。
+   * 同一会话仅叠加一次，避免重复回填导致数值翻倍。
+   */
+  hydrateSession(sessionId: string, persisted: PersistedSessionMetrics): void {
+    const state = this.ensureSession(sessionId);
+    if (state.hydrated === true) return;
+    state.hydrated = true;
+    if (
+      typeof persisted.turns === 'number' &&
+      Number.isInteger(persisted.turns) &&
+      persisted.turns > 0
+    ) {
+      // 若已观测到 DSH 会话级权威 data.turn，则取 max 避免叠加虚高；仅内存从 0 自增时按基线叠加。
+      state.turns =
+        state.hasExplicitTurn === true
+          ? Math.max(state.turns, persisted.turns)
+          : state.turns + persisted.turns;
+      if (state.active !== undefined) {
+        state.active.turn = Math.max(state.active.turn, state.turns);
+      }
+      if (state.lastCompleted !== undefined) {
+        state.lastCompleted = {
+          ...state.lastCompleted,
+          turn: Math.max(state.lastCompleted.turn, state.turns),
+        };
+      }
+    }
+    if (
+      typeof persisted.cumulativeCostCny === 'number' &&
+      Number.isFinite(persisted.cumulativeCostCny) &&
+      persisted.cumulativeCostCny >= 0
+    ) {
+      state.cumulativeCostCny += persisted.cumulativeCostCny;
+      state.hasCumulativeCost = true;
+      if (state.lastCompleted !== undefined) {
+        state.lastCompleted = {
+          ...state.lastCompleted,
+          cumulativeCostCny: state.cumulativeCostCny,
+        };
+      }
+    }
+    if (typeof persisted.lastModel === 'string' && persisted.lastModel.trim() !== '') {
+      if (state.lastModel === undefined) state.lastModel = persisted.lastModel.trim();
+      if (state.active !== undefined && state.active.model === undefined) {
+        state.active.model = state.lastModel;
+      }
+      if (state.lastCompleted !== undefined && state.lastCompleted.model === undefined) {
+        state.lastCompleted = { ...state.lastCompleted, model: state.lastModel };
+      }
+    }
+    if (
+      typeof persisted.lastReasoningEffort === 'string' &&
+      persisted.lastReasoningEffort.trim() !== ''
+    ) {
+      if (state.lastReasoningEffort === undefined) {
+        state.lastReasoningEffort = persisted.lastReasoningEffort.trim();
+      }
+      if (state.active !== undefined && state.active.reasoningEffort === undefined) {
+        state.active.reasoningEffort = state.lastReasoningEffort;
+      }
+      if (state.lastCompleted !== undefined && state.lastCompleted.reasoningEffort === undefined) {
+        state.lastCompleted = {
+          ...state.lastCompleted,
+          reasoningEffort: state.lastReasoningEffort,
+        };
+      }
+    }
+  }
+
+  /** 导出当前会话可用于持久化的核心遥测字段。 */
+  persistedMetrics(sessionId: string): PersistedSessionMetrics | undefined {
+    const state = this.sessions.get(sessionId);
+    if (state === undefined) return undefined;
+    const out: {
+      turns?: number;
+      cumulativeCostCny?: number;
+      lastModel?: string;
+      lastReasoningEffort?: string;
+    } = {};
+    if (state.turns > 0) out.turns = state.turns;
+    if (state.hasCumulativeCost) out.cumulativeCostCny = Number(state.cumulativeCostCny.toFixed(6));
+    if (state.lastModel !== undefined) out.lastModel = state.lastModel;
+    if (state.lastReasoningEffort !== undefined)
+      out.lastReasoningEffort = state.lastReasoningEffort;
+    return Object.keys(out).length === 0 ? undefined : out;
+  }
+
   /** 消费一条 DSH `session/event`。 */
   recordEvent(sessionId: string, rawEvent: unknown): void {
     const event = asRecord(rawEvent);
@@ -256,7 +367,9 @@ export class TurnMetricsCollector {
         return;
       }
       case 'turn/start': {
-        const turnNum = positiveNum(data?.['turn']) ?? state.turns + 1;
+        const explicitTurn = positiveNum(data?.['turn']);
+        if (explicitTurn !== undefined) state.hasExplicitTurn = true;
+        const turnNum = explicitTurn ?? state.turns + 1;
         state.turns = Math.max(state.turns, Math.floor(turnNum));
         state.active = this.createActiveTurn(state, time);
         return;
@@ -392,7 +505,46 @@ export class TurnMetricsCollector {
     if (state.active !== undefined) {
       return this.materialize(sessionId, state, state.active);
     }
-    return state.lastCompleted;
+    if (state.lastCompleted !== undefined) {
+      return state.lastCompleted;
+    }
+    if (
+      state.turns > 0 ||
+      state.hasCumulativeCost ||
+      state.lastModel !== undefined ||
+      state.lastReasoningEffort !== undefined
+    ) {
+      return {
+        sessionId,
+        role: this.isDispatchSession(sessionId) ? 'dispatch' : 'worker',
+        turn: state.turns,
+        ...(state.lastModel === undefined ? {} : { model: state.lastModel }),
+        ...(state.lastReasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: state.lastReasoningEffort }),
+        inputTokens: 0,
+        uncachedInputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        ...(state.hasCumulativeCost ? { cumulativeCostCny: state.cumulativeCostCny } : {}),
+        durationMs: 0,
+        steps: 0,
+        llmMs: 0,
+        toolMs: 0,
+        toolCallCount: 0,
+        topTools: [],
+        toolErrors: [],
+        llmRetries: 0,
+        modifiedFiles: [],
+        subagentCount: 0,
+        compactedThisTurn: false,
+        compactionCount: state.compactionCount,
+        longContextTriggered: false,
+        endReason: 'completed',
+      };
+    }
+    return undefined;
   }
 
   /** 读取指定会话已观测到的轮次数（1-based；无记录返回 0）。 */
@@ -409,6 +561,12 @@ export class TurnMetricsCollector {
   lastModel(sessionId: string): string | undefined {
     const state = this.sessions.get(sessionId);
     return state?.active?.model ?? state?.lastModel;
+  }
+
+  /** 读取指定会话最新已观测推理级别（reasoningEffort）。 */
+  lastReasoningEffort(sessionId: string): string | undefined {
+    const state = this.sessions.get(sessionId);
+    return state?.active?.reasoningEffort ?? state?.lastReasoningEffort;
   }
 
   private ensureSession(sessionId: string): SessionMetricsState {
@@ -561,12 +719,21 @@ export function detectAnomalies(snapshot: TurnMetricsSnapshot): string[] {
   return alerts;
 }
 
-/** 构造卡片底部默认折叠的「执行详情」Markdown 正文。 */
+/** 构造卡片底部默认折叠的「执行详情」Markdown 正文（Dispatch 与 Worker 完全同构）。 */
 export function buildExecutionDetailsMarkdown(
   snapshot: TurnMetricsSnapshot,
-  worker?: WorkerMetricsMeta,
+  meta?: SessionMetricsMeta,
 ): string | undefined {
   const lines: string[] = [];
+
+  if (snapshot.model !== undefined || snapshot.reasoningEffort !== undefined) {
+    const modelParts: string[] = [];
+    if (snapshot.model !== undefined) modelParts.push(snapshot.model);
+    if (snapshot.reasoningEffort !== undefined) {
+      modelParts.push(`effort: ${snapshot.reasoningEffort}`);
+    }
+    lines.push(`- **模型与推理**：${modelParts.join(' · ')}`);
+  }
 
   if (snapshot.steps > 0) {
     const timingParts: string[] = [`LLM ${formatDuration(snapshot.llmMs)}`];
@@ -596,17 +763,35 @@ export function buildExecutionDetailsMarkdown(
   }
 
   if (snapshot.contextTokens !== undefined && snapshot.contextWindow !== undefined) {
+    const compactionSuffix =
+      snapshot.compactionCount > 0
+        ? ` · 累计压缩 ${snapshot.compactionCount} 次${snapshot.compactedThisTurn ? '（本轮已触发）' : ''}`
+        : '';
     lines.push(
-      `- **上下文窗口**：${formatTokenCount(snapshot.contextTokens)} / ${formatTokenCount(snapshot.contextWindow)}（${snapshot.contextPercent ?? 0}%）${snapshot.compactionCount > 0 ? ` · 累计压缩 ${snapshot.compactionCount} 次` : ''}`,
+      `- **上下文窗口**：${formatTokenCount(snapshot.contextTokens)} / ${formatTokenCount(snapshot.contextWindow)}（${snapshot.contextPercent ?? 0}%）${compactionSuffix}`,
+    );
+  } else if (snapshot.compactionCount > 0) {
+    lines.push(
+      `- **上下文压缩**：累计压缩 ${snapshot.compactionCount} 次${snapshot.compactedThisTurn ? '（本轮已触发）' : ''}`,
     );
   }
 
-  const envParts: string[] = [];
-  if (worker?.workspaceId !== undefined && worker.workspaceId !== '') {
-    envParts.push(`工作区 \`${worker.workspaceId}\``);
+  const costParts: string[] = [];
+  if (snapshot.costCny !== undefined) costParts.push(`本轮 ${formatCny(snapshot.costCny)}`);
+  if (snapshot.cumulativeCostCny !== undefined) {
+    costParts.push(`会话累计 ${formatCny(snapshot.cumulativeCostCny)}`);
   }
-  if (worker?.webGuiUrl !== undefined && worker.webGuiUrl !== '') {
-    envParts.push(`[在 Web GUI 中打开](${worker.webGuiUrl})`);
+  if (snapshot.longContextTriggered) costParts.push('已触发长上下文阶梯价');
+  if (costParts.length > 0) {
+    lines.push(`- **费用明细**：${costParts.join(' · ')}`);
+  }
+
+  const envParts: string[] = [];
+  if (meta?.workspaceId !== undefined && meta.workspaceId !== '') {
+    envParts.push(`工作区 \`${meta.workspaceId}\``);
+  }
+  if (meta?.webGuiUrl !== undefined && meta.webGuiUrl !== '') {
+    envParts.push(`[在 Web GUI 中打开](${meta.webGuiUrl})`);
   }
   if (envParts.length > 0) {
     lines.push(`- **工作区与会话**：${envParts.join(' · ')}`);
@@ -616,20 +801,22 @@ export function buildExecutionDetailsMarkdown(
 }
 
 /**
- * 将单轮快照与可选 Worker 元数据渲染为飞书卡片/气泡底部的 `NotifyMetricsBlock`。
- * - 纯 Dispatch 回复自动退化为单行 `dispatch · model · in/out · cache% · ¥cost · duration`；
- * - 关联 Worker 时输出双行极简灰字 + 异常自动高亮 + 可折叠执行详情。
+ * 将单轮快照与会话元信息渲染为飞书卡片底部的 `NotifyMetricsBlock`（Dispatch 与 Worker 100% 同构）：
+ * - 第 1 行：`model(effort) · in/out · cache% · ¥本轮 · duration`；
+ * - 第 2 行：`<label/workerId> · 第 N 轮 · X steps · ctx Y% · 累计 ¥总计[ · 状态]`；
+ * - 展开「执行详情」：模型/推理、耗时、工具、改动、上下文与压缩、费用、工作区与 Web GUI 链接。
  */
 export function formatMetricsBlock(
   snapshot: TurnMetricsSnapshot,
-  worker?: WorkerMetricsMeta,
+  meta?: SessionMetricsMeta,
 ): NotifyMetricsBlock {
   const primaryParts: string[] = [];
-  if (worker === undefined && snapshot.role === 'dispatch') {
-    primaryParts.push('dispatch');
-  }
   if (snapshot.model !== undefined) {
-    primaryParts.push(snapshot.model);
+    primaryParts.push(
+      snapshot.reasoningEffort !== undefined
+        ? `${snapshot.model}(${snapshot.reasoningEffort})`
+        : snapshot.model,
+    );
   }
   if (snapshot.inputTokens > 0 || snapshot.outputTokens > 0) {
     primaryParts.push(
@@ -645,32 +832,33 @@ export function formatMetricsBlock(
   primaryParts.push(formatDuration(snapshot.durationMs));
   const primaryLine = primaryParts.join(' · ');
 
-  let workerLine: string | undefined;
-  if (worker !== undefined) {
-    const secondParts: string[] = [worker.workerId, `第 ${snapshot.turn} 轮`];
-    if (snapshot.steps > 0) {
-      secondParts.push(`${snapshot.steps} ${snapshot.steps === 1 ? 'step' : 'steps'}`);
-    }
-    if (snapshot.contextPercent !== undefined) {
-      secondParts.push(`ctx ${snapshot.contextPercent}%`);
-    }
-    if (snapshot.cumulativeCostCny !== undefined) {
-      secondParts.push(`累计 ${formatCny(snapshot.cumulativeCostCny)}`);
-    }
-    if (worker.statusLabel !== '') {
-      secondParts.push(worker.statusLabel);
-    }
-    workerLine = secondParts.join(' · ');
+  const identityLabel =
+    meta?.label ??
+    meta?.workerId ??
+    (snapshot.role === 'dispatch' ? 'dispatch' : snapshot.sessionId);
+  const secondParts: string[] = [identityLabel, `第 ${snapshot.turn} 轮`];
+  if (snapshot.steps > 0) {
+    secondParts.push(`${snapshot.steps} ${snapshot.steps === 1 ? 'step' : 'steps'}`);
   }
+  if (snapshot.contextPercent !== undefined) {
+    secondParts.push(`ctx ${snapshot.contextPercent}%`);
+  }
+  if (snapshot.cumulativeCostCny !== undefined) {
+    secondParts.push(`累计 ${formatCny(snapshot.cumulativeCostCny)}`);
+  }
+  const statusLabel = meta?.statusLabel?.trim() ?? '';
+  if (statusLabel !== '') {
+    secondParts.push(statusLabel);
+  }
+  const workerLine = secondParts.join(' · ');
 
   const anomalies = detectAnomalies(snapshot);
-  const detailsMarkdown = buildExecutionDetailsMarkdown(snapshot, worker);
+  const detailsMarkdown = buildExecutionDetailsMarkdown(snapshot, meta);
 
   return {
     primaryLine,
-    ...(workerLine === undefined ? {} : { workerLine }),
+    workerLine,
     anomalies,
     ...(detailsMarkdown === undefined ? {} : { detailsMarkdown }),
   };
 }
-

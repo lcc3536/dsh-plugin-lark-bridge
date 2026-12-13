@@ -73,6 +73,7 @@ describe('配置', () => {
       'sessionModel',
       'sessionEffort',
       'sessionPreset',
+      'autoArchiveIdleHours',
     ]);
     expect(DEFAULT_CONFIG).toEqual({
       workspaceRoot: '',
@@ -80,6 +81,7 @@ describe('配置', () => {
       sessionModel: '',
       sessionEffort: '',
       sessionPreset: 'sa-dispatch',
+      autoArchiveIdleHours: 24,
     });
   });
 

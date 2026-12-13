@@ -242,6 +242,13 @@ export class SuperAgentService implements LarkSuperAgentService {
   private takeoverReporter: TakeoverReporter | undefined;
   /** 按工作区串行的投递链。 */
   private readonly deliveryChains = new Map<string, Promise<unknown>>();
+  /** 按任务标识去重串行的归档恢复链。 */
+  private readonly restoringTasks = new Map<
+    string,
+    Promise<{ taskId: string; sessionId: string }>
+  >();
+  /** 正在执行静默自动归档的会话集合，用于绕过 archive-notices.json 与二次结案。 */
+  private readonly silentArchiving = new Set<string>();
 
   constructor(ctx: ContextLike, options: SuperAgentServiceOptions = {}) {
     this.ctx = ctx;
@@ -487,17 +494,78 @@ export class SuperAgentService implements LarkSuperAgentService {
   }
 
   /** 按任务标识自动恢复已归档任务（无论结束原因），若其会话已归档则一并解除归档。 */
-  async restoreArchivedTask(taskId: string): Promise<{ taskId: string; sessionId: string }> {
+  async restoreArchivedTask(
+    taskId: string,
+    options?: { readonly threadId?: string },
+  ): Promise<{ taskId: string; sessionId: string }> {
     const id = taskId.trim();
     if (id === '') throw new Error('restoreArchivedTask needs a task id');
+    const inflight = this.restoringTasks.get(id);
+    if (inflight !== undefined) return inflight;
+    const job = this.doRestoreArchivedTask(id, options).finally(() => {
+      if (this.restoringTasks.get(id) === job) this.restoringTasks.delete(id);
+    });
+    this.restoringTasks.set(id, job);
+    return job;
+  }
+
+  /** 单次归档恢复实现：幂等检查、底层会话存在性校验、解除归档、迁回台账与 threadId 补写。 */
+  private async doRestoreArchivedTask(
+    id: string,
+    options?: { readonly threadId?: string },
+  ): Promise<{ taskId: string; sessionId: string }> {
     const root = await this.storageRoot();
     const notes = this.notes(root);
+    const threadId = options?.threadId?.trim() ?? '';
     const archivedTask = await notes.readArchivedTaskById(id);
     if (archivedTask === undefined) {
+      // 并发或重入场景下若已被恢复到活跃台账，直接幂等返回。
+      const activeTasks = await notes.listTasks();
+      const existing = activeTasks.find((item) => item.id === id);
+      if (existing !== undefined) {
+        if (threadId !== '' && existing.threadId !== threadId) {
+          await notes.updateTask({ taskId: existing.id, threadId }).catch(() => undefined);
+        }
+        return { taskId: existing.id, sessionId: existing.sessionId };
+      }
       throw new Error(`archived task not found: ${id}`);
     }
-    const registry = this.ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined;
+
+    // 恢复前校验底层 Session 存在性，防止把已物理删除的会话还原为僵尸活跃任务。
+    const registry = this.ctx.get('workspaceRegistry') as
+      | (WorkspaceRegistryLike & {
+          query?(): Iterable<unknown>;
+          archiveSession?(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>;
+        })
+      | undefined;
     const archivedSessions = new Set<string>(registry?.archivedSessionIds ?? []);
+    const persistence = this.ctx.get('sessionPersistence') as
+      | { open?(sessionId: string, mode: 'read'): Promise<{ close(): Promise<void> }> }
+      | undefined;
+    if (typeof persistence?.open === 'function') {
+      let handle: { close(): Promise<void> } | undefined;
+      try {
+        handle = await persistence.open(archivedTask.sessionId, 'read');
+      } catch (error) {
+        throw new Error(
+          `session not found for archived task ${id} (${archivedTask.sessionId}): ${errorMessage(error)}`,
+        );
+      } finally {
+        await handle?.close().catch(() => undefined);
+      }
+    } else if (
+      typeof registry?.query === 'function' &&
+      !archivedSessions.has(archivedTask.sessionId)
+    ) {
+      const present = new Set<string>();
+      for (const record of registry.query()) {
+        if (isRecord(record) && typeof record.id === 'string') present.add(record.id);
+      }
+      if (!present.has(archivedTask.sessionId)) {
+        throw new Error(`session not found for archived task ${id}: ${archivedTask.sessionId}`);
+      }
+    }
+
     if (archivedSessions.has(archivedTask.sessionId)) {
       if (typeof registry?.unarchiveSession !== 'function') {
         throw new Error('workspaceRegistry cannot unarchive sessions');
@@ -505,12 +573,49 @@ export class SuperAgentService implements LarkSuperAgentService {
       await registry.unarchiveSession(archivedTask.sessionId);
     }
     const restored = await notes.restoreTask(archivedTask);
+    if (threadId !== '' && archivedTask.threadId !== threadId) {
+      await notes.updateTask({ taskId: restored.taskId, threadId }).catch(() => undefined);
+    }
     try {
       await removeArchiveNotices(root, (notice) => notice.taskId === restored.taskId);
     } catch {
       // 清理归档通知失败不影响任务恢复主流程。
     }
     return { taskId: restored.taskId, sessionId: archivedTask.sessionId };
+  }
+
+  /** 判断会话当前是否活跃（运行中 Agent 或挂起的自动上报判定链/子代理）。 */
+  isSessionBusy(sessionId: string): boolean {
+    const agent = this.agent(sessionId) as { readonly status?: unknown } | undefined;
+    if (agent?.status === 'running') return true;
+    return this.takeoverReporter?.isBusy?.(sessionId) === true;
+  }
+
+  /**
+   * 静默归档空闲任务：
+   * 先标记 `silentArchiving` 绕过 `archive-notices.json`，再走 DSH `archiveSession(id, { stopActivity: false })`
+   * 底层安全校验，最后以 `idle_archived` 写入台账归档。
+   */
+  async archiveTaskSilently(taskId: string, sessionId: string): Promise<void> {
+    const registry = this.ctx.get('workspaceRegistry') as
+      | (WorkspaceRegistryLike & {
+          archiveSession?(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>;
+        })
+      | undefined;
+    const archivedSessions = new Set<string>(registry?.archivedSessionIds ?? []);
+    this.silentArchiving.add(sessionId);
+    try {
+      // 半成功恢复：若上次 archiveSession 已完成但 endTask 失败，本次跳过重复归档直接补写台账。
+      if (!archivedSessions.has(sessionId)) {
+        if (typeof registry?.archiveSession !== 'function') {
+          throw new Error('workspaceRegistry cannot archive sessions');
+        }
+        await registry.archiveSession(sessionId, { stopActivity: false });
+      }
+      await this.endTask(taskId, 'idle_archived');
+    } finally {
+      this.silentArchiving.delete(sessionId);
+    }
   }
 
   /** 校验工作区在宿主注册表中存在。 */
@@ -846,8 +951,9 @@ export class SuperAgentService implements LarkSuperAgentService {
     }
   }
 
-  /** 结束被归档会话的任务，并记下待注入的归档通知。 */
+  /** 结束被归档会话的任务，并记下待注入的归档通知；主动静默归档时直接跳过。 */
   async notifyArchived(sessionId: string): Promise<void> {
+    if (this.silentArchiving.has(sessionId)) return;
     try {
       const state = await this.bridgeState();
       if (state.workspaceRoot === null) return;

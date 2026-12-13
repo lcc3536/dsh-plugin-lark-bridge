@@ -102,6 +102,14 @@ export class TurnReporter {
     }
   }
 
+  /** 判断会话是否仍有未结算的轮次、挂起的判定链或运行中子代理。 */
+  isBusy(sessionId: string): boolean {
+    if (this.chains.has(sessionId)) return true;
+    const current = this.turns.get(sessionId);
+    if (current !== undefined && !current.settled) return true;
+    return this.options.hasRunningSubagent(sessionId);
+  }
+
   /** 会话被接管时补发最后轮次的文本；判定条件与轮次结束上报相同。 */
   async catchUp(sessionId: string, taskId: string): Promise<void> {
     await this.enqueue(sessionId, async () => {

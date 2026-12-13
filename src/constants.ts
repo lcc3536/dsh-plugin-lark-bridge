@@ -24,15 +24,6 @@ export const SEEN_LIMIT = 500;
 /** 卡片本地索引最多保留的消息条数。 */
 export const CARD_INDEX_LIMIT = 500;
 
-/** 单条飞书文本消息的最大字符数。 */
-export const MAX_MESSAGE_CHARS = 15_000;
-
-/** mode: 'auto' 下维持轻量气泡文本的最大字符数。 */
-export const AUTO_CARD_MAX_TEXT_CHARS = 400;
-
-/** mode: 'auto' 下维持轻量气泡文本的最大非空行数。 */
-export const AUTO_CARD_MAX_TEXT_LINES = 8;
-
 /** 引用正文最多保留的字符数。 */
 export const QUOTE_MAX_CHARS = 500;
 

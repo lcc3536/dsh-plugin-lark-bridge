@@ -7,6 +7,7 @@ import { dirname } from 'node:path';
 import { replaceFile } from './atomic.ts';
 
 import { SEEN_LIMIT } from './constants.ts';
+import type { PersistedSessionMetrics } from './turn-metrics.ts';
 import { normalizeWorkspacePath } from './workspace-path.ts';
 
 /** `state.json` 的内容。 */
@@ -19,6 +20,8 @@ export interface BridgeState {
   title: string | null;
   /** 已注入的消息标识与时间，用于去重。 */
   seen: Record<string, number>;
+  /** Dispatch 会话的持久化遥测基线（跨重启保留轮次、累计花费、模型与推理级别）。 */
+  dispatchMetrics?: PersistedSessionMetrics;
   /** 最近一次写入时间（ISO）。 */
   updatedAt: string;
 }
@@ -40,6 +43,42 @@ function isState(value: unknown): value is BridgeState {
     record['seen'] !== null &&
     typeof record['updatedAt'] === 'string'
   );
+}
+
+/** 清洗并校验持久化遥测基线，避免损坏字段污染状态。 */
+function sanitizePersistedMetrics(value: unknown): PersistedSessionMetrics | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const out: {
+    turns?: number;
+    cumulativeCostCny?: number;
+    lastModel?: string;
+    lastReasoningEffort?: string;
+  } = {};
+  if (
+    typeof record['turns'] === 'number' &&
+    Number.isInteger(record['turns']) &&
+    record['turns'] > 0
+  ) {
+    out.turns = record['turns'];
+  }
+  if (
+    typeof record['cumulativeCostCny'] === 'number' &&
+    Number.isFinite(record['cumulativeCostCny']) &&
+    record['cumulativeCostCny'] >= 0
+  ) {
+    out.cumulativeCostCny = record['cumulativeCostCny'];
+  }
+  if (typeof record['lastModel'] === 'string' && record['lastModel'].trim() !== '') {
+    out.lastModel = record['lastModel'].trim();
+  }
+  if (
+    typeof record['lastReasoningEffort'] === 'string' &&
+    record['lastReasoningEffort'].trim() !== ''
+  ) {
+    out.lastReasoningEffort = record['lastReasoningEffort'].trim();
+  }
+  return Object.keys(out).length === 0 ? undefined : out;
 }
 
 /** 只保留最近 `limit` 条去重记录。 */
@@ -73,14 +112,21 @@ export class StateStore {
     try {
       const text = await readFile(this.file, 'utf8');
       const parsed: unknown = JSON.parse(text);
-      this.cache = isState(parsed)
-        ? {
-            ...parsed,
-            workspaceRoot:
-              parsed.workspaceRoot === null ? null : normalizeWorkspacePath(parsed.workspaceRoot),
-            seen: trimSeen(parsed.seen, this.limit),
-          }
-        : emptyState();
+      if (isState(parsed)) {
+        const dispatchMetrics = sanitizePersistedMetrics(parsed.dispatchMetrics);
+        const loaded: BridgeState = {
+          sessionId: parsed.sessionId,
+          workspaceRoot:
+            parsed.workspaceRoot === null ? null : normalizeWorkspacePath(parsed.workspaceRoot),
+          title: parsed.title,
+          seen: trimSeen(parsed.seen, this.limit),
+          updatedAt: parsed.updatedAt,
+          ...(dispatchMetrics === undefined ? {} : { dispatchMetrics }),
+        };
+        this.cache = loaded;
+      } else {
+        this.cache = emptyState();
+      }
     } catch {
       this.cache = emptyState();
     }
@@ -101,12 +147,24 @@ export class StateStore {
   ): Promise<BridgeState> {
     return this.enqueue(async () => {
       const current = await this.load();
+      const sessionChanged = patch.sessionId !== undefined && patch.sessionId !== current.sessionId;
       const next: BridgeState = {
         ...current,
         ...patch,
         seen: trimSeen({ ...current.seen, ...(patch.seen ?? {}) }, this.limit),
         updatedAt: new Date().toISOString(),
       };
+      // 切换或新建 Dispatch 会话时自动清空旧会话累计遥测，避免把旧账单带入新会话。
+      if (sessionChanged && patch.dispatchMetrics === undefined) {
+        delete next.dispatchMetrics;
+      } else if (patch.dispatchMetrics !== undefined) {
+        const sanitized = sanitizePersistedMetrics(patch.dispatchMetrics);
+        if (sanitized === undefined) {
+          delete next.dispatchMetrics;
+        } else {
+          next.dispatchMetrics = sanitized;
+        }
+      }
       if (next.workspaceRoot !== null) {
         next.workspaceRoot = normalizeWorkspacePath(next.workspaceRoot);
       }

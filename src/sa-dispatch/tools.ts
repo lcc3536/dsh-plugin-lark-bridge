@@ -195,6 +195,10 @@ export function buildWorkerSendTool(deps: {
       },
       text: { type: 'string', required: true, description: '发给该 Worker 的指令或回复正文。' },
       message_id: { type: 'string', description: '可选：来源飞书消息 message_id。' },
+      thread_id: {
+        type: 'string',
+        description: '可选：飞书 P2P Thread 标识（omt_xxx），用于唤醒归档 Worker 时补写话题映射。',
+      },
     },
     output: {
       schema: { type: 'json' as const },
@@ -206,14 +210,22 @@ export function buildWorkerSendTool(deps: {
       const text = textOf(args.text);
       if (text === '') throw new ToolArgsError(['text must not be empty']);
       const messageId = textOf(args.message_id);
+      const threadId = textOf(args.thread_id);
       let task = await findActiveWorker(service, workerId);
       let restored = false;
       if (task === undefined) {
-        try {
-          await service.restoreArchivedTask(workerId);
-          restored = true;
-        } catch {
+        if (typeof service.restoreArchivedTask !== 'function') {
           throw new Error(`worker ${workerId} not found`);
+        }
+        try {
+          await service.restoreArchivedTask(workerId, threadId === '' ? undefined : { threadId });
+          restored = true;
+        } catch (error) {
+          const detail = messageOf(error);
+          if (detail.includes(`archived task not found: ${workerId}`)) {
+            throw new Error(`worker ${workerId} not found`);
+          }
+          throw new Error(`Could not restore archived worker '${workerId}': ${detail}`);
         }
         task = await requireActiveWorker(service, workerId);
       }
@@ -228,6 +240,7 @@ export function buildWorkerSendTool(deps: {
       await service.updateTask({
         taskId: workerId,
         status: 'in_progress',
+        ...(threadId !== '' && task.threadId !== threadId ? { threadId } : {}),
         addMessage: {
           text,
           ...(messageId === '' ? {} : { messageId }),

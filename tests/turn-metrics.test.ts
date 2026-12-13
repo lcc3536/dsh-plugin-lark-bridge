@@ -143,6 +143,12 @@ describe('TurnMetricsCollector', () => {
     expect(snap?.contextPercent).toBe(9);
     expect(collector.turnCount('sess-w1')).toBe(1);
     expect(collector.lastModel('sess-w1')).toBe('gemini-4-neon');
+    expect(collector.lastReasoningEffort('sess-w1')).toBe('high');
+    expect(collector.persistedMetrics('sess-w1')).toMatchObject({
+      turns: 1,
+      lastModel: 'gemini-4-neon',
+      lastReasoningEffort: 'high',
+    });
 
     const block = formatMetricsBlock(snap!, {
       workerId: 'worker-20261211184000-a1b2',
@@ -151,10 +157,11 @@ describe('TurnMetricsCollector', () => {
       webGuiUrl: 'http://127.0.0.1:28888/?session=sess-w1',
     });
     expect(block.anomalies).toEqual([]);
-    expect(block.primaryLine).toBe('gemini-4-neon · 18k/1k · 89% cache · ¥0.16 · 6.0s');
+    expect(block.primaryLine).toBe('gemini-4-neon(high) · 18k/1k · 89% cache · ¥0.16 · 6.0s');
     expect(block.workerLine).toBe(
       'worker-20261211184000-a1b2 · 第 1 轮 · 1 step · ctx 9% · 累计 ¥0.16 · 待命',
     );
+    expect(block.detailsMarkdown).toContain('gemini-4-neon · effort: high');
     expect(block.detailsMarkdown).toContain('LLM 3.0s · Tool 2.5s');
     expect(block.detailsMarkdown).toContain('`a.ts`、`b.ts`');
     expect(block.detailsMarkdown).toContain('http://127.0.0.1:28888/?session=sess-w1');
@@ -163,7 +170,7 @@ describe('TurnMetricsCollector', () => {
     expect(collector.snapshot('sess-w1')?.durationMs).toBe(6_000);
   });
 
-  it('纯 Dispatch 进行中轮次退化为单行脚注，并自动检测全部 7 类异常信号', () => {
+  it('Dispatch 与 Worker 统一双行同构脚注，并自动检测全部 7 类异常信号', () => {
     const pricing = new PricingCatalog();
     let clock = 10_000;
     const collector = new TurnMetricsCollector({
@@ -227,9 +234,16 @@ describe('TurnMetricsCollector', () => {
     expect(liveSnap.durationMs).toBe(3_000);
     expect(liveSnap.toolMs).toBe(900); // 500ms + 400ms open tool
 
-    const dispatchBlock = formatMetricsBlock(liveSnap);
-    expect(dispatchBlock.primaryLine.startsWith('dispatch · claude-haiku-5.5')).toBe(true);
-    expect(dispatchBlock.workerLine).toBeUndefined();
+    const dispatchBlock = formatMetricsBlock(liveSnap, {
+      label: 'dispatch',
+      webGuiUrl: 'http://127.0.0.1:28888/?session=sess-dispatch',
+    });
+    expect(dispatchBlock.primaryLine.startsWith('claude-haiku-5.5 · ')).toBe(true);
+    expect(dispatchBlock.workerLine).toContain('dispatch · 第 2 轮 · 1 step · ctx 83% · 累计 ');
+    expect(dispatchBlock.detailsMarkdown).toContain(
+      'http://127.0.0.1:28888/?session=sess-dispatch',
+    );
+    expect(dispatchBlock.detailsMarkdown).toContain('累计压缩 1 次（本轮已触发）');
     expect(dispatchBlock.anomalies.some((a) => a.includes('上下文压缩'))).toBe(true);
     expect(dispatchBlock.anomalies.some((a) => a.includes('上下文占用 83%'))).toBe(true);
     expect(dispatchBlock.anomalies.some((a) => a.includes('长上下文阶梯价'))).toBe(true);

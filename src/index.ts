@@ -14,6 +14,7 @@ import { cardIndexPath, type PluginConfig, readConfig, statePath } from './confi
 import { PLUGIN_LABEL } from './constants.ts';
 import { extractDispatchReceipt, sendDispatchReceipt } from './dispatch-receipt.ts';
 import type { LarkSuperAgentService, WorkspaceRegistryLike } from './lark-super-agent/api.ts';
+import { AutoArchiveScheduler } from './lark-super-agent/auto-archive.ts';
 import { larkLastCreatedAtOf, larkMessageIdsOf } from './message.ts';
 import { findTaskByThreadOrRoot, readActiveTasks, resolveTask } from './notify-tasks.ts';
 import { LOG_RETENTION_DAYS, logDirForWorkspace, ObservabilityLogger } from './observability.ts';
@@ -210,6 +211,32 @@ export function apply(ctx: Context, config?: unknown): void {
   });
   ctx.effect(() => () => restartRecovery.dispose(), `${PLUGIN_LABEL}: restart recovery`);
 
+  const autoArchiver = new AutoArchiveScheduler({
+    getIdleHours: () => current.autoArchiveIdleHours,
+    getDispatchSessionId: () => store.current.sessionId,
+    readTasks: async () => {
+      const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
+      if (service === undefined) return [];
+      const { tasks } = await service.taskLogContext();
+      return tasks;
+    },
+    isSessionBusy: (sessionId) => {
+      if (ctx.agents?.get(SessionId(sessionId))?.status === 'running') return true;
+      const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
+      return service?.isSessionBusy?.(sessionId) === true;
+    },
+    archiveSilently: async (taskId, sessionId) => {
+      const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
+      if (typeof service?.archiveTaskSilently !== 'function') {
+        throw new Error('larkSuperAgent.archiveTaskSilently is unavailable');
+      }
+      await service.archiveTaskSilently(taskId, sessionId);
+    },
+    logger: ctx.logger,
+  });
+  autoArchiver.start();
+  ctx.effect(() => () => autoArchiver.stop(), `${PLUGIN_LABEL}: auto archive`);
+
   reconcile = async (): Promise<void> => {
     if (!auth.current.ready) bridge.stop();
     const result = await selection.resolve();
@@ -244,6 +271,7 @@ export function apply(ctx: Context, config?: unknown): void {
     resolveMetrics: ({ dispatchSessionId, worker }) => {
       pricing.maybeRefresh();
       if (worker !== undefined) {
+        metrics.hydrateSession(worker.sessionId, worker);
         const snap = metrics.snapshot(worker.sessionId);
         if (snap === undefined) return undefined;
         const statusLabel =
@@ -264,8 +292,21 @@ export function apply(ctx: Context, config?: unknown): void {
         });
       }
       if (dispatchSessionId !== undefined) {
+        if (
+          !metrics.isHydrated(dispatchSessionId) &&
+          store.current.sessionId === dispatchSessionId &&
+          store.current.dispatchMetrics !== undefined
+        ) {
+          metrics.hydrateSession(dispatchSessionId, store.current.dispatchMetrics);
+        }
         const snap = metrics.snapshot(dispatchSessionId);
-        return snap === undefined ? undefined : formatMetricsBlock(snap);
+        if (snap === undefined) return undefined;
+        const webGuiUrl = webGuiSessionUrl(dispatchSessionId);
+        return formatMetricsBlock(snap, {
+          label: 'dispatch',
+          sessionId: dispatchSessionId,
+          ...(webGuiUrl === undefined ? {} : { webGuiUrl }),
+        });
       }
       return undefined;
     },
@@ -345,6 +386,7 @@ export function apply(ctx: Context, config?: unknown): void {
         workerSessionId === undefined ? 0 : metrics.turnCount(workerSessionId),
         workerSessionId === undefined ? undefined : metrics.lastModel(workerSessionId),
         workerSessionId === undefined ? false : metrics.isRunning(workerSessionId),
+        workerSessionId === undefined ? undefined : metrics.lastReasoningEffort(workerSessionId),
       );
       if (receipt !== undefined) {
         void sendDispatchReceipt(
@@ -377,6 +419,35 @@ export function apply(ctx: Context, config?: unknown): void {
         : undefined;
     if (record.type === 'turn/start') {
       reactions.onTurnStart(sessionId);
+      if (!metrics.isHydrated(sessionId)) {
+        const hydrateWorker = (): void => {
+          const service = ctx.get('larkSuperAgent') as Partial<LarkSuperAgentService> | undefined;
+          if (typeof service?.managedTask === 'function') {
+            void service
+              .managedTask(sessionId)
+              .then((task) => {
+                if (task !== undefined) metrics.hydrateSession(sessionId, task);
+              })
+              .catch(() => undefined);
+          }
+        };
+        if (store.current.sessionId === null || sessionId === store.current.sessionId) {
+          void store
+            .load()
+            .then((state) => {
+              if (state.sessionId === sessionId) {
+                if (state.dispatchMetrics !== undefined) {
+                  metrics.hydrateSession(sessionId, state.dispatchMetrics);
+                }
+              } else {
+                hydrateWorker();
+              }
+            })
+            .catch(() => hydrateWorker());
+        } else {
+          hydrateWorker();
+        }
+      }
       return;
     }
     if (record.type !== 'turn/end') return;
@@ -389,6 +460,42 @@ export function apply(ctx: Context, config?: unknown): void {
       kind === 'completed' ? 'completed' : kind === 'error' ? 'error' : 'aborted';
     sessions.clearTurnAnchor(sessionId);
     reactions.onTurnEnd(sessionId, outcome);
+    const persistWorkerMetrics = (): void => {
+      const service = ctx.get('larkSuperAgent') as Partial<LarkSuperAgentService> | undefined;
+      if (typeof service?.managedTask === 'function' && typeof service?.updateTask === 'function') {
+        const updateTask = service.updateTask.bind(service);
+        void service
+          .managedTask(sessionId)
+          .then((task) => {
+            if (task === undefined) return;
+            // 先确保历史基线已回填（幂等），防止快轮次/报错轮次早于 turn/start 读盘完成而覆盖历史累计值。
+            metrics.hydrateSession(sessionId, task);
+            const persisted = metrics.persistedMetrics(sessionId);
+            if (persisted === undefined) return;
+            return updateTask({ taskId: task.id, ...persisted });
+          })
+          .catch(() => undefined);
+      }
+    };
+    if (store.current.sessionId === null || sessionId === store.current.sessionId) {
+      void store
+        .load()
+        .then((state) => {
+          if (state.sessionId !== sessionId) {
+            persistWorkerMetrics();
+            return;
+          }
+          if (state.dispatchMetrics !== undefined) {
+            metrics.hydrateSession(sessionId, state.dispatchMetrics);
+          }
+          const persisted = metrics.persistedMetrics(sessionId);
+          if (persisted === undefined) return;
+          return store.patch({ dispatchMetrics: persisted });
+        })
+        .catch(() => undefined);
+    } else {
+      persistWorkerMetrics();
+    }
   });
 
   ctx.on('workspace/session-archived', (payload) => {
@@ -432,6 +539,14 @@ export function apply(ctx: Context, config?: unknown): void {
   };
 
   runCheck();
+  void store
+    .load()
+    .then((state) => {
+      if (state.sessionId !== null && state.dispatchMetrics !== undefined) {
+        metrics.hydrateSession(state.sessionId, state.dispatchMetrics);
+      }
+    })
+    .catch(() => undefined);
 
   ctx.on('domain/changed', (change) => {
     if (!selection.invalidate(change)) return;

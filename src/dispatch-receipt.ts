@@ -17,6 +17,7 @@ export interface DispatchReceipt {
   readonly prompt: string;
   readonly workspaceId?: string;
   readonly model?: string;
+  readonly reasoningEffort?: string;
   readonly agentPreset?: string;
   readonly turn: number;
   readonly restored?: boolean;
@@ -52,6 +53,7 @@ export function extractDispatchReceipt(
   existingTurns = 0,
   observedModel?: string,
   workerRunning = false,
+  observedEffort?: string,
 ): DispatchReceipt | undefined {
   if (toolName !== 'worker_create' && toolName !== 'worker_send') return undefined;
   const args = asRecord(rawArgs);
@@ -67,6 +69,11 @@ export function extractDispatchReceipt(
   const title = nonEmptyStr(value['title']) ?? nonEmptyStr(args['title']);
   const workspaceId = nonEmptyStr(value['workspaceId']) ?? nonEmptyStr(args['workspace_id']);
   const model = nonEmptyStr(value['model']) ?? nonEmptyStr(args['model']) ?? observedModel;
+  const reasoningEffort =
+    nonEmptyStr(value['reasoningEffort']) ??
+    nonEmptyStr(args['effort']) ??
+    nonEmptyStr(args['reasoningEffort']) ??
+    observedEffort;
   const agentPreset = nonEmptyStr(value['agentPreset']);
   const replyTo = nonEmptyStr(args['message_id']);
   const restored = value['restored'] === true;
@@ -79,6 +86,7 @@ export function extractDispatchReceipt(
     prompt,
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(model === undefined ? {} : { model }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     ...(agentPreset === undefined ? {} : { agentPreset }),
     turn:
       toolName === 'worker_create'
@@ -91,24 +99,31 @@ export function extractDispatchReceipt(
   };
 }
 
-/** 生成派单回执卡片顶栏标题。 */
+/** 生成派单回执卡片标题条文案（默认收起态下展示紧凑摘要与轮次）。 */
 export function receiptSummaryOf(receipt: DispatchReceipt): string {
   const prefix =
     receipt.kind === 'create' ? '已派发' : receipt.restored === true ? '已恢复并转交' : '已转交';
-  return receipt.title !== undefined ? `${prefix} · ${receipt.title}` : prefix;
+  const base = receipt.title !== undefined ? `${prefix} · ${receipt.title}` : prefix;
+  return `${base}（第 ${receipt.turn} 轮）`;
 }
 
 /** 生成派单回执卡片底部的极简灰字元数据行。 */
 export function receiptMetaLineOf(receipt: DispatchReceipt): string {
   const parts: string[] = [receipt.workerId, `第 ${receipt.turn} 轮`];
   if (receipt.workspaceId !== undefined) parts.push(receipt.workspaceId);
-  if (receipt.model !== undefined) parts.push(receipt.model);
+  if (receipt.model !== undefined) {
+    parts.push(
+      receipt.reasoningEffort !== undefined
+        ? `${receipt.model}(${receipt.reasoningEffort})`
+        : receipt.model,
+    );
+  }
   if (receipt.agentPreset !== undefined) parts.push(`preset:${receipt.agentPreset}`);
   if (receipt.restored === true) parts.push('已恢复归档');
   return parts.join(' · ');
 }
 
-/** 构造派单回执 Card 2.0 数组（完整展示 prompt，不折叠隐藏，底部附逻辑元数据）。 */
+/** 构造派单回执 Card 2.0 数组（中性灰底标题条默认收起，点击展开完整 prompt 与元数据）。 */
 export function buildDispatchReceiptCards(receipt: DispatchReceipt): Record<string, unknown>[] {
   const metrics: NotifyMetricsBlock = {
     primaryLine: receiptMetaLineOf(receipt),
@@ -117,7 +132,7 @@ export function buildDispatchReceiptCards(receipt: DispatchReceipt): Record<stri
   return buildCards({
     title: receiptSummaryOf(receipt),
     text: receipt.prompt,
-    status: 'progress',
+    defaultExpanded: false,
     ...(receipt.title === undefined ? {} : { workerTitle: receipt.title }),
     metrics,
   });

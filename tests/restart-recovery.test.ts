@@ -197,13 +197,21 @@ describe('notifyInterruptedWorkers', () => {
     expect(argv[12]).toMatch(/^lark-restart-/);
     const card = JSON.parse(opts.input ?? '{}') as {
       schema?: string;
-      header?: { title?: { content?: string }; template?: string };
-      body?: { elements?: Array<{ elements?: Array<{ content?: string }> }> };
+      header?: unknown;
+      body?: {
+        elements?: Array<{
+          header?: { background_color?: string; title?: { content?: string } };
+          elements?: Array<{ columns?: Array<{ elements?: Array<{ content?: string }> }> }>;
+        }>;
+      };
     };
     expect(card.schema).toBe('2.0');
-    expect(card.header?.title?.content).toBe('执行已中断');
-    expect(card.header?.template).toBe('red');
-    expect(card.body?.elements?.[0]?.elements?.[0]?.content).toBe(RESTART_INTERRUPTED_MESSAGE);
+    expect(card.header).toBeUndefined();
+    expect(card.body?.elements?.[0]?.header?.background_color).toBe('red-50');
+    expect(card.body?.elements?.[0]?.header?.title?.content).toContain('执行已中断');
+    expect(card.body?.elements?.[0]?.elements?.[0]?.columns?.[0]?.elements?.[0]?.content).toBe(
+      RESTART_INTERRUPTED_MESSAGE,
+    );
     expect(markTaskFailed).toHaveBeenCalledWith('t_interrupted');
     expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('t_interrupted'));
   });
@@ -382,10 +390,16 @@ describe('插件启动接线（apply）', () => {
       expect(replyCall?.[0]).toContain('interactive');
       const sentCard = JSON.parse(
         ((replyCall?.[1] as { input?: string } | undefined)?.input ?? '{}') as string,
-      ) as { body?: { elements?: Array<{ elements?: Array<{ content?: string }> }> } };
-      expect(sentCard.body?.elements?.[0]?.elements?.[0]?.content).toBe(
-        RESTART_INTERRUPTED_MESSAGE,
-      );
+      ) as {
+        body?: {
+          elements?: Array<{
+            elements?: Array<{ columns?: Array<{ elements?: Array<{ content?: string }> }> }>;
+          }>;
+        };
+      };
+      expect(
+        sentCard.body?.elements?.[0]?.elements?.[0]?.columns?.[0]?.elements?.[0]?.content,
+      ).toBe(RESTART_INTERRUPTED_MESSAGE);
       expect(updateTask).toHaveBeenCalledWith({ taskId: 'task_int', status: 'failed' });
 
       ctx._dispose();
