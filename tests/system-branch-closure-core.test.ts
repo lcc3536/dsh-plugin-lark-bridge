@@ -989,7 +989,7 @@ describe('5. src/tools.ts branch closure', () => {
     expect(nullRes.ok).toBe(true);
     expect(nullRes.messageId).toBeUndefined();
 
-    // 4. Interactive card with worker_id and NO summary -> onCardSent receives summary: '' (L365)
+    // 4. Interactive card with worker_id and NO title -> onCardSent receives extracted body excerpt
     const cardSent = vi.fn();
     const cardRes = await sendNotification(
       {
@@ -998,11 +998,11 @@ describe('5. src/tools.ts branch closure', () => {
         resolveTask: async () => ({ id: 'w1', title: '任务一', sessionId: 's1' }),
         onCardSent: cardSent,
       },
-      { text: 'card body', mode: 'card', worker_id: 'w1' },
+      { text: 'card body', worker_id: 'w1' },
     );
     expect(cardRes.ok).toBe(true);
     expect(cardSent).toHaveBeenCalledWith('om_1', {
-      summary: '',
+      summary: 'card body',
       taskId: 'w1',
       taskTitle: '任务一',
     });

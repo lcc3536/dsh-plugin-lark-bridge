@@ -1,21 +1,24 @@
 /**
- * `lark_notify` 工具：以 bot 身份向已绑定用户发送飞书消息，支持文本与卡片两种模式、
- * 可选精确回复某条用户消息、可选关联任务。导出 NOTIFY_TOOL 与 sendNotification。
+ * `lark_notify` 工具：以 bot 身份向已绑定用户发送 100% 极简正交 Card 2.0 消息与本地媒体附件，
+ * 暴露 4 个严格正交的呈现层字段（`title` / `status` / `text` / `sections`）以及路由与附件字段。
+ * 导出 NOTIFY_ARGS_SCHEMA、NotifyResult、NotifyDeps、NotifyToolDeps、sendNotification 与 buildNotifyTool。
  */
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { type Attachment, AttachmentError, resolveAttachments } from './attachments.ts';
 import type { LarkCli } from './cli.ts';
-import {
-  AUTO_CARD_MAX_TEXT_CHARS,
-  AUTO_CARD_MAX_TEXT_LINES,
-  MAX_MESSAGE_CHARS,
-  NOTIFY_TOOL_NAME,
-} from './constants.ts';
+import { NOTIFY_TOOL_NAME } from './constants.ts';
 import { BridgeError } from './errors.ts';
-import { buildCards, isNotifyStatus, NOTIFY_STATUSES, type NotifyStatus } from './notify-card.ts';
+import {
+  buildCards,
+  type CardSection,
+  cardIndexSummaryOf,
+  isNotifyStatus,
+  NOTIFY_STATUSES,
+  type NotifyStatus,
+} from './notify-card.ts';
 import type { ResolvedTask } from './notify-tasks.ts';
-import { formatMetricsForBubble, type NotifyMetricsBlock } from './turn-metrics.ts';
+import type { NotifyMetricsBlock } from './turn-metrics.ts';
 import type { Agent, ToolDefinition, ToolRunContext } from './types.ts';
 import { describeError } from './utils.ts';
 
@@ -27,9 +30,9 @@ export interface NotifyResult {
   readonly messageIds?: readonly string[];
   /** 已发出的附件条数。 */
   readonly attachmentCount?: number;
-  /** 带 task_id 且解析成功时的任务会话标识，只供界面使用。 */
+  /** 带 worker_id 且解析成功时的任务会话标识，只供界面使用。 */
   readonly taskSessionId?: string;
-  /** 带 task_id 且解析成功时的任务名称，只供界面使用。 */
+  /** 带 worker_id 且解析成功时的任务名称，只供界面使用。 */
   readonly taskTitle?: string;
   readonly error?: {
     readonly code: string;
@@ -46,7 +49,7 @@ export interface NotifyDeps {
   readonly getCli: () => LarkCli;
   /** 当前可用的用户 open_id；未知时返回 undefined。 */
   readonly getOwner: () => string | undefined;
-  /** 按 task_id 解析未结束任务；缺省时带 task_id 的调用报错。 */
+  /** 按 worker_id 解析未结束或已归档任务；缺省时带 worker_id 的调用报错。 */
   readonly resolveTask?: (taskId: string) => Promise<ResolvedTask>;
   /** 卡片发出后记录 message_id 到摘要与任务元信息的轻量本地索引。 */
   readonly onCardSent?: (
@@ -74,9 +77,35 @@ export interface NotifyToolDeps extends NotifyDeps {
   readonly onDelivered?: (sessionId: string) => void;
 }
 
-/** 参数 schema：`text` 与 `attachments` 至少提供一个，其余可选。 */
+/** 单个平铺折叠抽屉 schema。 */
+const CARD_SECTION_SCHEMA = z.object({
+  title: z.string().describe('抽屉标题（非空短标题）'),
+  content: z.string().describe('抽屉内 Markdown 正文'),
+  expanded: z.boolean().describe('是否默认展开，默认 false（收起）').optional(),
+});
+
+/** 参数 schema：`text`、`sections` 与 `attachments` 至少提供一个，其余严格正交可选。 */
 export const NOTIFY_ARGS_SCHEMA = z.object({
-  text: z.string().describe('发给用户的 Markdown 正文；仅发 attachments 时可省略').optional(),
+  title: z
+    .string()
+    .describe('可选顶栏标题（建议 ≤24 字）；省略且无 status 时渲染无顶栏极简卡片')
+    .optional(),
+  status: z
+    .enum(NOTIFY_STATUSES)
+    .describe(
+      '可选语义状态：progress（进展·蓝）/ done（已完成·绿）/ question（待确认·橙）/ error（异常·红）；省略即中性素白默认态',
+    )
+    .optional(),
+  text: z
+    .string()
+    .describe(
+      '直接展开显示的主正文 Markdown（永不擅自折叠）；与 sections / attachments 至少提供一个',
+    )
+    .optional(),
+  sections: z
+    .array(CARD_SECTION_SCHEMA)
+    .describe('可选平铺无框折叠抽屉列表，适合放详细分析、长代码、日志等按需展开内容')
+    .optional(),
   attachments: z
     .array(z.string())
     .describe(
@@ -88,20 +117,6 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
     .boolean()
     .describe(
       '是否在目标消息下以私聊话题（Thread）回复；带 worker_id 时默认自动回复到该 Worker 的 Thread',
-    )
-    .optional(),
-  mode: z
-    .enum(['auto', 'text', 'card'])
-    .describe('auto（默认，按长度/结构自动选气泡或卡片）；text 强制普通消息；card 强制卡片')
-    .optional(),
-  summary: z
-    .string()
-    .describe('可选短标题（建议 ≤20 字），仅需要醒目卡片标题时传入，日常短回复省略')
-    .optional(),
-  status: z
-    .enum(NOTIFY_STATUSES)
-    .describe(
-      '语义状态：info（常规）/ progress（进展）/ done（完成）/ question（待确认）/ error（异常）；仅正式里程碑、拍板或异常时使用，日常短回复省略',
     )
     .optional(),
   worker_id: z
@@ -155,75 +170,73 @@ function readOptionalText(
   return { value: value.trim() };
 }
 
-/** 围栏代码块开头（``` 或 ~~~）。 */
-const FENCED_CODE_RE = /^ {0,3}(`{3,}|~{3,})/m;
-
-/** Markdown 表格分隔行（例如 `| --- | :---: |`）。 */
-const MARKDOWN_TABLE_RE = /^\|?[\s:-]+\|[\s|:-]+$/m;
-
-/** 确定性载体路由：决定发普通气泡（text）还是 Card 2.0（card）。 */
-export function resolveCarrier(input: {
-  readonly mode?: 'auto' | 'text' | 'card';
-  readonly text: string;
-  readonly summary?: string;
-  readonly status?: NotifyStatus;
-}): 'text' | 'card' {
-  if (input.mode === 'card') return 'card';
-  if (input.mode === 'text') return 'text';
-  if (input.summary !== undefined) {
-    return 'card';
+/** 校验并归一化可选的 `sections` 折叠抽屉数组。 */
+function readOptionalSections(raw: unknown): {
+  readonly sections?: readonly CardSection[];
+  readonly error?: NotifyResult;
+} {
+  if (raw === undefined) return {};
+  if (!Array.isArray(raw)) {
+    return { error: failure('invalid-sections', 'sections 必须是折叠抽屉对象数组') };
   }
-  if (input.status !== undefined && input.status !== 'info') return 'card';
-  const trimmed = input.text.trim();
-  if (trimmed === '') return 'text';
-  if (trimmed.length > AUTO_CARD_MAX_TEXT_CHARS) return 'card';
-  const nonEmptyLines = trimmed.split(/\r?\n/).filter((line) => line.trim() !== '').length;
-  if (nonEmptyLines > AUTO_CARD_MAX_TEXT_LINES) return 'card';
-  if (FENCED_CODE_RE.test(trimmed) || MARKDOWN_TABLE_RE.test(trimmed)) return 'card';
-  return 'text';
+  const sections: CardSection[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return { error: failure('invalid-sections', 'sections 的每一项必须是对象') };
+    }
+    const obj = item as Record<string, unknown>;
+    if (typeof obj['title'] !== 'string' || obj['title'].trim() === '') {
+      return { error: failure('invalid-sections', 'sections 每项的 title 必须是非空字符串') };
+    }
+    if (typeof obj['content'] !== 'string' || obj['content'].trim() === '') {
+      return { error: failure('invalid-sections', 'sections 每项的 content 必须是非空字符串') };
+    }
+    if (obj['expanded'] !== undefined && typeof obj['expanded'] !== 'boolean') {
+      return { error: failure('invalid-sections', 'sections 每项的 expanded 必须是布尔值') };
+    }
+    sections.push({
+      title: obj['title'].trim(),
+      content: obj['content'],
+      ...(obj['expanded'] === undefined ? {} : { expanded: obj['expanded'] }),
+    });
+  }
+  return { sections };
 }
 
-/** 一次待发送的消息：正文、卡片或一个附件。 */
+/** 一次待发送的消息：Card 2.0 卡片或一个媒体附件。 */
 interface Outgoing {
-  readonly type: 'post' | 'interactive' | 'image' | 'file';
+  readonly type: 'interactive' | 'image' | 'file';
   readonly body?: string;
   readonly cardSummary?: string;
   readonly attachment?: Attachment;
 }
 
-/** 组织正文消息：text 模式不超过单条上限时发 post 富文本，超过时发正文铺开的卡片；card 模式走 Card 2.0。 */
-function outgoingOf(
-  mode: 'text' | 'card',
+/** 组织 Card 2.0 标题/正文/抽屉消息；三者均空时返回空数组（纯附件场景）。 */
+function outgoingCardsOf(
   text: string,
-  summary: string | undefined,
+  sections: readonly CardSection[],
+  title: string | undefined,
   workerTitle: string | undefined,
   workerArchived: boolean | undefined,
   status: NotifyStatus | undefined,
   metrics: NotifyMetricsBlock | undefined,
 ): Outgoing[] {
-  const hasText = text.trim() !== '';
-  if (!hasText) return [];
-  const cardOf = (title: string | undefined, plain: boolean): Outgoing[] =>
-    buildCards({
-      ...(title === undefined ? {} : { summary: title }),
-      markdown: text,
-      ...(status === undefined ? {} : { status }),
-      ...(workerTitle === undefined ? {} : { workerTitle }),
-      ...(workerArchived === true ? { workerArchived: true } : {}),
-      ...(plain ? { plain: true } : {}),
-      ...(metrics === undefined ? {} : { metrics }),
-    }).map((card) => ({
-      type: 'interactive',
-      body: JSON.stringify(card),
-      ...(title === undefined ? {} : { cardSummary: title }),
-    }));
-  if (mode === 'card') {
-    return cardOf(summary, false);
-  }
-  const footer = metrics === undefined ? '' : formatMetricsForBubble(metrics);
-  const full = footer === '' ? text : `${text}\n\n${footer}`;
-  if (full.length > MAX_MESSAGE_CHARS) return cardOf(summary, true);
-  return [{ type: 'post', body: full }];
+  if (title === undefined && text.trim() === '' && sections.length === 0) return [];
+  const cardInput = {
+    ...(title === undefined ? {} : { title }),
+    ...(text.trim() === '' ? {} : { text }),
+    ...(sections.length === 0 ? {} : { sections }),
+    ...(status === undefined ? {} : { status }),
+    ...(workerTitle === undefined ? {} : { workerTitle }),
+    ...(workerArchived === true ? { workerArchived: true } : {}),
+    ...(metrics === undefined ? {} : { metrics }),
+  };
+  const indexSummary = cardIndexSummaryOf(cardInput);
+  return buildCards(cardInput).map((card) => ({
+    type: 'interactive',
+    body: JSON.stringify(card),
+    cardSummary: indexSummary,
+  }));
 }
 
 /** 解析 worker_id；失败返回统一的错误结果。 */
@@ -245,7 +258,7 @@ async function resolveTaskOrFail(
 }
 
 /**
- * 校验参数并发送通知。
+ * 校验参数并发送 100% Card 2.0 通知（及可选本地媒体附件）。
  * @param deps - 配置、CLI、用户标识与 Worker 解析来源。
  * @param args - 工具参数。
  * @param workspace - 会话工作目录，附件按它解析；缺省用进程工作目录。
@@ -264,9 +277,12 @@ export async function sendNotification(
   const record = args as Record<string, unknown>;
   const rawText = record['text'];
   if (rawText !== undefined && typeof rawText !== 'string') {
-    return failure('invalid-text', 'text 必须是非空字符串');
+    return failure('invalid-text', 'text 必须是字符串');
   }
   const text = typeof rawText === 'string' ? rawText : '';
+  const parsedSections = readOptionalSections(record['sections']);
+  if (parsedSections.error !== undefined) return parsedSections.error;
+  const sections = parsedSections.sections ?? [];
   const rawAttachments = record['attachments'];
   if (
     rawAttachments !== undefined &&
@@ -276,8 +292,19 @@ export async function sendNotification(
     return failure('invalid-attachments', 'attachments 必须是路径字符串数组');
   }
   const attachmentPaths = (rawAttachments ?? []) as string[];
-  if (text.trim() === '' && attachmentPaths.length === 0) {
-    return failure('invalid-args', 'text 与 attachments 至少要给出一个');
+  const titleArg = readOptionalText(record, 'title', 'invalid-title');
+  if (titleArg.error !== undefined) return titleArg.error;
+  const legacySummaryArg =
+    titleArg.value === undefined ? readOptionalText(record, 'summary', 'invalid-summary') : {};
+  if (legacySummaryArg.error !== undefined) return legacySummaryArg.error;
+  const title = titleArg.value ?? legacySummaryArg.value;
+  if (
+    title === undefined &&
+    text.trim() === '' &&
+    sections.length === 0 &&
+    attachmentPaths.length === 0
+  ) {
+    return failure('invalid-args', 'title、text、sections 与 attachments 至少要给出一个');
   }
   const reply = readOptionalText(record, 'reply_to', 'invalid-reply-to');
   if (reply.error !== undefined) return reply.error;
@@ -285,23 +312,12 @@ export async function sendNotification(
   if (rawReplyInThread !== undefined && typeof rawReplyInThread !== 'boolean') {
     return failure('invalid-reply-in-thread', 'reply_in_thread 必须是布尔值');
   }
-  const rawMode = record['mode'];
-  if (rawMode !== undefined && rawMode !== 'auto' && rawMode !== 'text' && rawMode !== 'card') {
-    return failure('invalid-mode', 'mode 只能是 auto、text 或 card');
-  }
   const rawStatus = record['status'];
   if (rawStatus !== undefined && !isNotifyStatus(rawStatus)) {
     return failure('invalid-status', `status 只能是 ${NOTIFY_STATUSES.join(' / ')}`);
   }
   const status: NotifyStatus | undefined = rawStatus;
-  const summary = readOptionalText(record, 'summary', 'invalid-summary');
-  if (summary.error !== undefined) return summary.error;
-  const mode = resolveCarrier({
-    ...(rawMode === undefined ? {} : { mode: rawMode }),
-    text,
-    ...(summary.value === undefined ? {} : { summary: summary.value }),
-    ...(status === undefined ? {} : { status }),
-  });
+
   const workerArg = readOptionalText(record, 'worker_id', 'invalid-worker-id');
   if (workerArg.error !== undefined) return workerArg.error;
   const legacyTaskArg =
@@ -330,7 +346,7 @@ export async function sendNotification(
     ...(task === undefined ? {} : { worker: task }),
   });
   const outgoing: Outgoing[] = [
-    ...outgoingOf(mode, text, summary.value, task?.title, task?.archived, status, metrics),
+    ...outgoingCardsOf(text, sections, title, task?.title, task?.archived, status, metrics),
     ...attachments.map(
       (attachment): Outgoing => ({
         type: attachment.kind,
@@ -369,7 +385,7 @@ export async function sendNotification(
       const id = typeof data['message_id'] === 'string' ? data['message_id'] : undefined;
       if (id !== undefined) {
         messageIds.push(id);
-        if (item.type === 'interactive' && (item.cardSummary !== undefined || task !== undefined)) {
+        if (item.type === 'interactive') {
           try {
             await deps.onCardSent?.(id, {
               summary: item.cardSummary ?? '',
@@ -439,7 +455,7 @@ function isRootMessageGoneError(message: string): boolean {
   return /\b(?:230011|230050|230110)\b|recalled|deleted|撤回|删除/i.test(message);
 }
 
-/** 一次调用的参数与运行选项：正文走 stdin，附件走文件所在目录。 */
+/** 一次调用的参数与运行选项：卡片走 stdin，附件走文件所在目录。 */
 function sendArgsOf(
   item: Outgoing,
   owner: string,
@@ -457,9 +473,10 @@ function sendArgsOf(
       options: { cwd: attachment.dir },
     };
   }
-  const content =
-    item.type === 'post' ? ['--markdown', '-'] : ['--msg-type', 'interactive', '--content', '-'];
-  return { argv: [...prefix, ...content], options: { input: item.body ?? '' } };
+  return {
+    argv: [...prefix, '--msg-type', 'interactive', '--content', '-'],
+    options: { input: item.body ?? '' },
+  };
 }
 
 /** 构造工具定义。 */
@@ -467,7 +484,7 @@ export function buildNotifyTool(deps: NotifyToolDeps): ToolDefinition {
   return {
     name: NOTIFY_TOOL_NAME,
     description:
-      '以飞书机器人身份给已绑定用户发送私聊消息（支持 Markdown 正文、本地附件、精确回复/Thread 回复及按 worker_id 路由到对应 Worker Thread）。mode 默认 auto，自动选择气泡或卡片，返回首条消息 id 与已发附件数。',
+      '以飞书机器人身份给已绑定用户发送 100% 极简正交 Card 2.0 通知（由 title / status / text / sections 四个正交字段自由组合，并支持本地媒体附件、精确回复/Thread 回复及按 worker_id 路由到对应 Worker Thread），返回首条消息 id 与已发附件数。',
     parameters: parametersOf(NOTIFY_ARGS_SCHEMA),
     output: {
       schema: {

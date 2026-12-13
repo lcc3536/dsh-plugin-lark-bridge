@@ -674,15 +674,3 @@ export function formatMetricsBlock(
   };
 }
 
-/** 将 `NotifyMetricsBlock` 渲染为普通气泡（`post`）末尾附加文本。 */
-export function formatMetricsForBubble(block: NotifyMetricsBlock): string {
-  const lines: string[] = [];
-  if (block.anomalies.length > 0) {
-    lines.push(block.anomalies.join(' · '));
-  }
-  lines.push(block.primaryLine);
-  if (block.workerLine !== undefined) {
-    lines.push(block.workerLine);
-  }
-  return lines.join('\n');
-}

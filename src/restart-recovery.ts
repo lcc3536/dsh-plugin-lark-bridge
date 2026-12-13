@@ -6,6 +6,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { LarkCli } from './cli.ts';
+import { buildCards } from './notify-card.ts';
 import { describeError } from './utils.ts';
 
 /** 启动巡检所需最小日志接口。 */
@@ -135,6 +136,12 @@ export async function notifyInterruptedWorkers(
       continue;
     }
 
+    const [card] = buildCards({
+      title: '执行已中断',
+      status: 'error',
+      text: RESTART_INTERRUPTED_MESSAGE,
+      ...(task.title === undefined ? {} : { workerTitle: task.title }),
+    });
     const argv = [
       'im',
       '+messages-reply',
@@ -143,13 +150,15 @@ export async function notifyInterruptedWorkers(
       '--message-id',
       rootMessageId,
       '--reply-in-thread',
-      '--markdown',
+      '--msg-type',
+      'interactive',
+      '--content',
       '-',
       '--idempotency-key',
       `lark-restart-${randomUUID()}`.slice(0, 50),
     ];
     try {
-      await deps.getCli().json(argv, { input: RESTART_INTERRUPTED_MESSAGE });
+      await deps.getCli().json(argv, { input: JSON.stringify(card) });
     } catch (error) {
       errors += 1;
       deps.logger.warn(

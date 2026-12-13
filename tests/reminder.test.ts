@@ -94,7 +94,7 @@ describe('BRIDGE_REMINDER', () => {
     expect(BRIDGE_REMINDER).toContain('回复用户时调用 lark_notify');
     expect(BRIDGE_REMINDER).toContain('本轮正文留空或最多一句概述');
     expect(BRIDGE_REMINDER).toContain('通知失败时把完整内容留在正文');
-    expect(BRIDGE_REMINDER).toContain('以自然阅读流畅度优先');
+    expect(BRIDGE_REMINDER).toContain('所有通知均为飞书 Card 2.0');
     expect(BRIDGE_REMINDER).not.toContain('优先传 table');
     expect(BRIDGE_REMINDER).not.toContain('其他来源的用户消息');
   });

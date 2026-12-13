@@ -24,7 +24,7 @@ const NOTIFY_TOOL = 'lark_notify';
 const SUCCESS_RESULT =
   /^(?:已(?:发送|回复)给用户（[1-9]\d* 条）|已发送给用户(?:（消息 [^）\s]+）)?)$/;
 
-/** 支持的语义状态（与服务端 NotifyStatus 保持一致，不引入服务端模块以维持纯浏览器包）。 */
+/** 支持的语义状态（额外保留历史 `'info'` 以兼容旧会话记录；不引入服务端模块以维持纯浏览器包）。 */
 export type NotifyCardStatus = 'info' | 'progress' | 'done' | 'question' | 'error';
 
 const VALID_STATUSES: ReadonlySet<string> = new Set([
@@ -89,6 +89,26 @@ function attachmentPathsOf(value: unknown): readonly string[] | undefined {
   return paths.length === 0 ? undefined : paths;
 }
 
+/** 将可选的 `sections` 抽屉数组格式化为 Markdown 片段，供 Web GUI 完整展示。 */
+function formatSectionsMarkdown(value: unknown): string {
+  if (!Array.isArray(value)) return '';
+  const blocks: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const sec = item as Record<string, unknown>;
+    const title = nonEmpty(sec.title);
+    const content = typeof sec.content === 'string' ? sec.content.trim() : '';
+    if (title !== undefined && content !== '') {
+      blocks.push(`### ${title}\n\n${content}`);
+    } else if (content !== '') {
+      blocks.push(content);
+    } else if (title !== undefined) {
+      blocks.push(`### ${title}`);
+    }
+  }
+  return blocks.join('\n\n');
+}
+
 /**
  * 解析 `lark_notify` 的调用参数。
  * @param raw - `tool/call` 的参数字符串。
@@ -104,13 +124,20 @@ export function parseNotifyArgs(raw: string | undefined): NotifyArgs {
   }
   if (typeof value !== 'object' || value === null) return { text: '' };
   const record = value as Record<string, unknown>;
-  const text = typeof record.text === 'string' ? record.text : '';
+  const rawText = typeof record.text === 'string' ? record.text : '';
+  const sectionsMarkdown = formatSectionsMarkdown(record.sections);
+  const text =
+    rawText.trim() !== '' && sectionsMarkdown !== ''
+      ? `${rawText}\n\n${sectionsMarkdown}`
+      : rawText.trim() !== ''
+        ? rawText
+        : sectionsMarkdown;
   const rawStatus = record.status;
   const status: NotifyCardStatus | undefined =
     typeof rawStatus === 'string' && VALID_STATUSES.has(rawStatus)
       ? (rawStatus as NotifyCardStatus)
       : undefined;
-  const summary = record.mode !== 'text' ? nonEmpty(record.summary) : undefined;
+  const summary = nonEmpty(record.title) ?? nonEmpty(record.summary);
   const attachments = attachmentPathsOf(record.attachments);
   const taskId = nonEmpty(record.worker_id) ?? nonEmpty(record.task_id);
   return {

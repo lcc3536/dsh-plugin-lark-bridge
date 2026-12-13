@@ -6,7 +6,6 @@ import {
   detectAnomalies,
   formatDuration,
   formatMetricsBlock,
-  formatMetricsForBubble,
   formatTokenCount,
   mergeSpansMs,
   TurnMetricsCollector,
@@ -160,8 +159,6 @@ describe('TurnMetricsCollector', () => {
     expect(block.detailsMarkdown).toContain('`a.ts`、`b.ts`');
     expect(block.detailsMarkdown).toContain('http://127.0.0.1:28888/?session=sess-w1');
 
-    const bubble = formatMetricsForBubble(block);
-    expect(bubble).toBe(`${block.primaryLine}\n${block.workerLine}`);
     clock = 9_000;
     expect(collector.snapshot('sess-w1')?.durationMs).toBe(6_000);
   });
@@ -250,9 +247,9 @@ describe('TurnMetricsCollector', () => {
     const alerts = detectAnomalies(endedSnap);
     expect(alerts.some((a) => a.includes('非正常结束 (interrupted)'))).toBe(true);
 
-    // 气泡含异常行
-    const bubbleText = formatMetricsForBubble(formatMetricsBlock(endedSnap));
-    expect(bubbleText).toContain('⚡ 本轮已触发上下文压缩');
+    // 指标块含异常列表
+    const endedBlock = formatMetricsBlock(endedSnap);
+    expect(endedBlock.anomalies).toContain('⚡ 本轮已触发上下文压缩');
 
     // 超过 8 个修改文件时截断展示
     const manyFilesDetails = buildExecutionDetailsMarkdown({

@@ -96,17 +96,47 @@ describe('parseNotifyArgs', () => {
     ).toEqual({ text: '全文', summary: '已完成', taskId: 'task-1' });
   });
 
-  it('显式文本模式忽略 summary，auto/card 保留 summary，空值不产生字段', () => {
-    expect(parseNotifyArgs(JSON.stringify({ text: 'a', mode: 'text', summary: '总结' }))).toEqual({
+  it('优先读取 title 并兼容历史 summary，合并 sections 供 Web GUI 展示，空值不产生字段', () => {
+    expect(
+      parseNotifyArgs(JSON.stringify({ text: 'a', title: '新标题', summary: '旧总结' })),
+    ).toEqual({
       text: 'a',
+      summary: '新标题',
     });
     expect(parseNotifyArgs(JSON.stringify({ text: 'a', summary: '总结' }))).toEqual({
       text: 'a',
       summary: '总结',
     });
     expect(
-      parseNotifyArgs(JSON.stringify({ text: 'a', mode: 'card', summary: ' ', task_id: '' })),
-    ).toEqual({ text: 'a' });
+      parseNotifyArgs(
+        JSON.stringify({
+          text: '结论',
+          sections: [
+            { title: '细节', content: '展开内容' },
+            { title: ' ', content: '仅正文' },
+            { title: '仅标题', content: '' },
+            'ignore-non-object',
+          ],
+        }),
+      ),
+    ).toEqual({
+      text: '结论\n\n### 细节\n\n展开内容\n\n仅正文\n\n### 仅标题',
+    });
+    expect(
+      parseNotifyArgs(JSON.stringify({ sections: [{ title: '日志', content: 'line 1' }] })),
+    ).toEqual({
+      text: '### 日志\n\nline 1',
+    });
+    expect(
+      parseNotifyArgs(
+        JSON.stringify({ text: '   \n\t  ', sections: [{ title: '日志', content: 'line 1' }] }),
+      ),
+    ).toEqual({
+      text: '### 日志\n\nline 1',
+    });
+    expect(parseNotifyArgs(JSON.stringify({ text: 'a', summary: ' ', task_id: '' }))).toEqual({
+      text: 'a',
+    });
     expect(parseNotifyArgs('{')).toEqual({ text: '' });
   });
 });

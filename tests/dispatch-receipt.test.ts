@@ -101,16 +101,29 @@ describe('dispatch-receipt', () => {
     const cards = buildDispatchReceiptCards(receipt);
     expect(cards).toHaveLength(1);
     const body = cards[0]?.body as { elements: Array<Record<string, unknown>> };
-    expect(body.elements[0]).toEqual({
-      tag: 'markdown',
-      content: '## 步骤\n1. 读取配置\n2. 运行测试',
-    });
-    expect(body.elements[1]).toEqual({ tag: 'hr' });
-    expect(body.elements[2]).toEqual({
-      tag: 'markdown',
-      content: "<font color='grey'>worker-1 · 第 1 轮 · ws-a</font>",
-      text_size: 'notation',
-    });
+    expect(body.elements).toEqual([
+      {
+        tag: 'collapsible_panel',
+        expanded: true,
+        padding: '2px 0px 2px 0px',
+        header: {
+          padding: '2px 0px 2px 0px',
+          title: {
+            tag: 'markdown',
+            content: "<font color='grey'>收起 / 展开全部内容</font>",
+            text_size: 'notation',
+          },
+        },
+        elements: [
+          { tag: 'markdown', content: '## 步骤\n1. 读取配置\n2. 运行测试' },
+          {
+            tag: 'markdown',
+            content: "<font color='grey'>worker-1 · 第 1 轮 · ws-a</font>",
+            text_size: 'notation',
+          },
+        ],
+      },
+    ]);
   });
 
   it('sendDispatchReceipt 优先回复到 Worker Thread 并写入卡片索引；缺少 owner 时直接返回 false', async () => {

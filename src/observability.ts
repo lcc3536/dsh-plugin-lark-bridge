@@ -314,24 +314,44 @@ function summarizeToolArgs(
     const text = typeof record.text === 'string' ? record.text : '';
     const replyTo =
       typeof record.reply_to === 'string' && record.reply_to !== '' ? record.reply_to : undefined;
-    const taskId =
-      typeof record.task_id === 'string' && record.task_id !== '' ? record.task_id : undefined;
-    const mode = typeof record.mode === 'string' ? record.mode : undefined;
-    const summary =
-      typeof record.summary === 'string' ? previewText(record.summary, 120) : undefined;
+    const rawWorkerId =
+      typeof record.worker_id === 'string' && record.worker_id !== ''
+        ? record.worker_id
+        : typeof record.task_id === 'string' && record.task_id !== ''
+          ? record.task_id
+          : undefined;
+    const rawTitle =
+      typeof record.title === 'string' && record.title.trim() !== ''
+        ? record.title
+        : typeof record.summary === 'string' && record.summary.trim() !== ''
+          ? record.summary
+          : undefined;
+    const title = rawTitle === undefined ? undefined : previewText(rawTitle, 120);
+    const sections = Array.isArray(record.sections) ? record.sections : [];
+    const sectionsPreview = sections
+      .map((item) =>
+        typeof item === 'object' &&
+        item !== null &&
+        typeof (item as Record<string, unknown>).title === 'string'
+          ? String((item as Record<string, unknown>).title).trim()
+          : '',
+      )
+      .filter((item) => item !== '')
+      .join(' / ');
+    const previewSource = text.trim() !== '' ? text : sectionsPreview;
     return {
       ids: {
         ...(replyTo === undefined ? {} : { messageId: replyTo }),
-        ...(taskId === undefined ? {} : { taskId }),
+        ...(rawWorkerId === undefined ? {} : { taskId: rawWorkerId }),
       },
       data: {
         argsChars: rawChars,
-        ...(mode === undefined ? {} : { mode }),
         ...(replyTo === undefined ? {} : { replyTo }),
-        ...(taskId === undefined ? {} : { taskId }),
-        ...(summary === undefined ? {} : { summary }),
+        ...(rawWorkerId === undefined ? {} : { taskId: rawWorkerId }),
+        ...(title === undefined ? {} : { title, summary: title }),
+        ...(sections.length === 0 ? {} : { sectionsCount: sections.length }),
         textChars: text.length,
-        preview: previewText(text),
+        preview: previewText(previewSource),
       },
     };
   }

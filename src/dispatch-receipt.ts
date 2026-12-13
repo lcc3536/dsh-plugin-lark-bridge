@@ -115,11 +115,10 @@ export function buildDispatchReceiptCards(receipt: DispatchReceipt): Record<stri
     anomalies: [],
   };
   return buildCards({
-    summary: receiptSummaryOf(receipt),
-    markdown: receipt.prompt,
+    title: receiptSummaryOf(receipt),
+    text: receipt.prompt,
     status: 'progress',
     ...(receipt.title === undefined ? {} : { workerTitle: receipt.title }),
-    plain: true,
     metrics,
   });
 }
