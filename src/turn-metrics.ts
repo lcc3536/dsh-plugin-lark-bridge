@@ -329,6 +329,40 @@ export class TurnMetricsCollector {
     return Object.keys(out).length === 0 ? undefined : out;
   }
 
+  /**
+   * 主动同步会话的模型与推理级别（来自 `agent/pre-step.modelSelection`、`agent.model.current()` 等运行时快照）。
+   * 仅在未观测到更新值时补全，或用显式新选择覆盖旧值。
+   */
+  recordModelSelection(
+    sessionId: string,
+    selection: { readonly model?: unknown; readonly reasoningEffort?: unknown } | undefined,
+    overwrite = true,
+  ): void {
+    if (selection === undefined) return;
+    const model = nonEmptyStr(selection.model);
+    const effort = nonEmptyStr(selection.reasoningEffort);
+    if (model === undefined && effort === undefined) return;
+    const state = this.ensureSession(sessionId);
+    if (model !== undefined && (overwrite || state.lastModel === undefined)) {
+      state.lastModel = model;
+      if (state.active !== undefined && (overwrite || state.active.model === undefined)) {
+        state.active.model = model;
+      }
+      if (state.lastCompleted !== undefined && state.lastCompleted.model === undefined) {
+        state.lastCompleted = { ...state.lastCompleted, model };
+      }
+    }
+    if (effort !== undefined && (overwrite || state.lastReasoningEffort === undefined)) {
+      state.lastReasoningEffort = effort;
+      if (state.active !== undefined && (overwrite || state.active.reasoningEffort === undefined)) {
+        state.active.reasoningEffort = effort;
+      }
+      if (state.lastCompleted !== undefined && state.lastCompleted.reasoningEffort === undefined) {
+        state.lastCompleted = { ...state.lastCompleted, reasoningEffort: effort };
+      }
+    }
+  }
+
   /** 消费一条 DSH `session/event`。 */
   recordEvent(sessionId: string, rawEvent: unknown): void {
     const event = asRecord(rawEvent);
@@ -347,6 +381,13 @@ export class TurnMetricsCollector {
           positiveNum(capacity?.['contextWindow']) ??
           positiveNum(data?.['maxContextTokens']);
         if (cw !== undefined) state.contextWindow = cw;
+        return;
+      }
+      case 'model/selection': {
+        this.recordModelSelection(sessionId, {
+          model: data?.['model'],
+          reasoningEffort: data?.['reasoningEffort'],
+        });
         return;
       }
       case 'request/header': {
@@ -719,82 +760,67 @@ export function detectAnomalies(snapshot: TurnMetricsSnapshot): string[] {
   return alerts;
 }
 
-/** 构造卡片底部默认折叠的「执行详情」Markdown 正文（Dispatch 与 Worker 完全同构）。 */
+/** 构造卡片底部默认折叠的极简高密度执行详情（无新手说明标签，仅展示纯值，Dispatch 与 Worker 同构）。 */
 export function buildExecutionDetailsMarkdown(
   snapshot: TurnMetricsSnapshot,
   meta?: SessionMetricsMeta,
 ): string | undefined {
   const lines: string[] = [];
 
-  if (snapshot.model !== undefined || snapshot.reasoningEffort !== undefined) {
-    const modelParts: string[] = [];
-    if (snapshot.model !== undefined) modelParts.push(snapshot.model);
-    if (snapshot.reasoningEffort !== undefined) {
-      modelParts.push(`effort: ${snapshot.reasoningEffort}`);
-    }
-    lines.push(`- **模型与推理**：${modelParts.join(' · ')}`);
-  }
-
   if (snapshot.steps > 0) {
-    const timingParts: string[] = [`LLM ${formatDuration(snapshot.llmMs)}`];
+    const parts: string[] = [`LLM ${formatDuration(snapshot.llmMs)}`];
     if (snapshot.toolMs > 0 || snapshot.toolCallCount > 0) {
-      timingParts.push(`Tool ${formatDuration(snapshot.toolMs)}`);
+      parts.push(`Tool ${formatDuration(snapshot.toolMs)}`);
     }
-    const metaParts: string[] = [`${snapshot.steps} steps`];
-    if (snapshot.toolCallCount > 0) metaParts.push(`${snapshot.toolCallCount} 次工具调用`);
-    if (snapshot.subagentCount > 0) metaParts.push(`${snapshot.subagentCount} 个子代理`);
-    lines.push(`- **耗时拆解**：${timingParts.join(' · ')}（${metaParts.join('，')}）`);
+    if (snapshot.toolCallCount > 0) parts.push(`${snapshot.toolCallCount} tools`);
+    if (snapshot.subagentCount > 0) parts.push(`${snapshot.subagentCount} subagents`);
+    lines.push(parts.join(' · '));
   }
 
   if (snapshot.topTools.length > 0) {
-    const dist = snapshot.topTools
-      .map((t) =>
-        t.errors > 0 ? `${t.name}×${t.count} (${t.errors} err)` : `${t.name}×${t.count}`,
-      )
-      .join(' · ');
-    lines.push(`- **工具分布**：${dist}`);
+    lines.push(
+      snapshot.topTools
+        .map((t) =>
+          t.errors > 0 ? `${t.name}×${t.count} (${t.errors} err)` : `${t.name}×${t.count}`,
+        )
+        .join(' · '),
+    );
   }
 
   if (snapshot.modifiedFiles.length > 0) {
     const shown = snapshot.modifiedFiles.slice(0, 8).map((p) => `\`${basename(p)}\``);
     const suffix =
-      snapshot.modifiedFiles.length > 8 ? ` 等 ${snapshot.modifiedFiles.length} 个文件` : '';
-    lines.push(`- **本轮改动**：${shown.join('、')}${suffix}`);
+      snapshot.modifiedFiles.length > 8 ? ` +${snapshot.modifiedFiles.length - 8}` : '';
+    lines.push(`${shown.join(' · ')}${suffix}`);
   }
 
   if (snapshot.contextTokens !== undefined && snapshot.contextWindow !== undefined) {
-    const compactionSuffix =
+    const compact =
       snapshot.compactionCount > 0
-        ? ` · 累计压缩 ${snapshot.compactionCount} 次${snapshot.compactedThisTurn ? '（本轮已触发）' : ''}`
+        ? ` · compact ×${snapshot.compactionCount}${snapshot.compactedThisTurn ? ' (this turn)' : ''}`
         : '';
     lines.push(
-      `- **上下文窗口**：${formatTokenCount(snapshot.contextTokens)} / ${formatTokenCount(snapshot.contextWindow)}（${snapshot.contextPercent ?? 0}%）${compactionSuffix}`,
+      `ctx ${formatTokenCount(snapshot.contextTokens)}/${formatTokenCount(snapshot.contextWindow)} (${snapshot.contextPercent ?? 0}%)${compact}`,
     );
   } else if (snapshot.compactionCount > 0) {
     lines.push(
-      `- **上下文压缩**：累计压缩 ${snapshot.compactionCount} 次${snapshot.compactedThisTurn ? '（本轮已触发）' : ''}`,
+      `compact ×${snapshot.compactionCount}${snapshot.compactedThisTurn ? ' (this turn)' : ''}`,
     );
   }
 
-  const costParts: string[] = [];
-  if (snapshot.costCny !== undefined) costParts.push(`本轮 ${formatCny(snapshot.costCny)}`);
-  if (snapshot.cumulativeCostCny !== undefined) {
-    costParts.push(`会话累计 ${formatCny(snapshot.cumulativeCostCny)}`);
-  }
-  if (snapshot.longContextTriggered) costParts.push('已触发长上下文阶梯价');
-  if (costParts.length > 0) {
-    lines.push(`- **费用明细**：${costParts.join(' · ')}`);
+  if (snapshot.longContextTriggered) {
+    lines.push('long-ctx');
   }
 
   const envParts: string[] = [];
   if (meta?.workspaceId !== undefined && meta.workspaceId !== '') {
-    envParts.push(`工作区 \`${meta.workspaceId}\``);
+    envParts.push(`\`${meta.workspaceId}\``);
   }
   if (meta?.webGuiUrl !== undefined && meta.webGuiUrl !== '') {
-    envParts.push(`[在 Web GUI 中打开](${meta.webGuiUrl})`);
+    envParts.push(`[Web GUI](${meta.webGuiUrl})`);
   }
   if (envParts.length > 0) {
-    lines.push(`- **工作区与会话**：${envParts.join(' · ')}`);
+    lines.push(envParts.join(' · '));
   }
 
   return lines.length === 0 ? undefined : lines.join('\n');

@@ -161,10 +161,13 @@ describe('TurnMetricsCollector', () => {
     expect(block.workerLine).toBe(
       'worker-20261211184000-a1b2 · 第 1 轮 · 1 step · ctx 9% · 累计 ¥0.16 · 待命',
     );
-    expect(block.detailsMarkdown).toContain('gemini-4-neon · effort: high');
-    expect(block.detailsMarkdown).toContain('LLM 3.0s · Tool 2.5s');
-    expect(block.detailsMarkdown).toContain('`a.ts`、`b.ts`');
-    expect(block.detailsMarkdown).toContain('http://127.0.0.1:28888/?session=sess-w1');
+    expect(block.detailsMarkdown).not.toContain('模型与推理');
+    expect(block.detailsMarkdown).not.toContain('耗时拆解');
+    expect(block.detailsMarkdown).toContain('LLM 3.0s · Tool 2.5s · 3 tools · 1 subagents');
+    expect(block.detailsMarkdown).toContain('`a.ts` · `b.ts`');
+    expect(block.detailsMarkdown).toContain(
+      '`custom` · [Web GUI](http://127.0.0.1:28888/?session=sess-w1)',
+    );
 
     clock = 9_000;
     expect(collector.snapshot('sess-w1')?.durationMs).toBe(6_000);
@@ -241,9 +244,12 @@ describe('TurnMetricsCollector', () => {
     expect(dispatchBlock.primaryLine.startsWith('claude-haiku-5.5 · ')).toBe(true);
     expect(dispatchBlock.workerLine).toContain('dispatch · 第 2 轮 · 1 step · ctx 83% · 累计 ');
     expect(dispatchBlock.detailsMarkdown).toContain(
-      'http://127.0.0.1:28888/?session=sess-dispatch',
+      '[Web GUI](http://127.0.0.1:28888/?session=sess-dispatch)',
     );
-    expect(dispatchBlock.detailsMarkdown).toContain('累计压缩 1 次（本轮已触发）');
+    expect(dispatchBlock.detailsMarkdown).toContain('compact ×1 (this turn)');
+    expect(dispatchBlock.detailsMarkdown).toContain('long-ctx');
+    expect(dispatchBlock.detailsMarkdown).not.toContain('上下文窗口');
+    expect(dispatchBlock.detailsMarkdown).not.toContain('费用明细');
     expect(dispatchBlock.anomalies.some((a) => a.includes('上下文压缩'))).toBe(true);
     expect(dispatchBlock.anomalies.some((a) => a.includes('上下文占用 83%'))).toBe(true);
     expect(dispatchBlock.anomalies.some((a) => a.includes('长上下文阶梯价'))).toBe(true);
@@ -270,7 +276,7 @@ describe('TurnMetricsCollector', () => {
       ...endedSnap,
       modifiedFiles: Array.from({ length: 10 }, (_, i) => `/repo/f${i}.ts`),
     });
-    expect(manyFilesDetails).toContain('等 10 个文件');
+    expect(manyFilesDetails).toContain('+2');
 
     // isRunning 随 turn/start 与 turn/end 切换
     expect(collector.isRunning('sess-unknown')).toBe(false);
@@ -283,5 +289,33 @@ describe('TurnMetricsCollector', () => {
       data: { reason: { kind: 'completed' } },
     });
     expect(collector.isRunning('sess-dispatch')).toBe(false);
+  });
+
+  it('通过 model/selection 事件与 recordModelSelection 稳定捕获推理级别', () => {
+    const collector = new TurnMetricsCollector({ pricing: new PricingCatalog() });
+    collector.recordEvent('sess-m1', {
+      type: 'model/selection',
+      time: 1_000,
+      data: { provider: 'kuro-gemini4', model: 'gemini-4-neon', reasoningEffort: 'low' },
+    });
+    expect(collector.lastModel('sess-m1')).toBe('gemini-4-neon');
+    expect(collector.lastReasoningEffort('sess-m1')).toBe('low');
+
+    // overwrite=false 不覆盖已有值
+    collector.recordModelSelection(
+      'sess-m1',
+      { model: 'other-model', reasoningEffort: 'high' },
+      false,
+    );
+    expect(collector.lastModel('sess-m1')).toBe('gemini-4-neon');
+    expect(collector.lastReasoningEffort('sess-m1')).toBe('low');
+
+    // overwrite=true（如 agent/pre-step.modelSelection）更新为最新有效选择
+    collector.recordModelSelection('sess-m1', {
+      model: 'gpt-6.2-astra',
+      reasoningEffort: 'max',
+    });
+    expect(collector.lastModel('sess-m1')).toBe('gpt-6.2-astra');
+    expect(collector.lastReasoningEffort('sess-m1')).toBe('max');
   });
 });

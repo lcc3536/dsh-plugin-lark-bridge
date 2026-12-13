@@ -264,6 +264,17 @@ export function apply(ctx: Context, config?: unknown): void {
     if (rawBase === undefined) return undefined;
     return `${rawBase.replace(/\/+$/, '')}/?session=${encodeURIComponent(sessionId)}`;
   };
+  /** 从活跃 Agent 实例同步模型与推理级别（兜底重启后尚未触发新 request/header 的会话）。 */
+  const syncLiveAgentModel = (sessionId: string): void => {
+    const agent = ctx.agents?.get(SessionId(sessionId)) as
+      | { model?: { current?: () => { model?: string; reasoningEffort?: string } | undefined } }
+      | undefined;
+    const currentSelection =
+      typeof agent?.model?.current === 'function' ? agent.model.current() : undefined;
+    if (currentSelection !== undefined) {
+      metrics.recordModelSelection(sessionId, currentSelection, false);
+    }
+  };
   const notifyTool = buildNotifyTool({
     getCli: () => cli,
     getOwner: () => auth.current.ownerOpenId,
@@ -272,6 +283,7 @@ export function apply(ctx: Context, config?: unknown): void {
       pricing.maybeRefresh();
       if (worker !== undefined) {
         metrics.hydrateSession(worker.sessionId, worker);
+        syncLiveAgentModel(worker.sessionId);
         const snap = metrics.snapshot(worker.sessionId);
         if (snap === undefined) return undefined;
         const statusLabel =
@@ -299,6 +311,7 @@ export function apply(ctx: Context, config?: unknown): void {
         ) {
           metrics.hydrateSession(dispatchSessionId, store.current.dispatchMetrics);
         }
+        syncLiveAgentModel(dispatchSessionId);
         const snap = metrics.snapshot(dispatchSessionId);
         if (snap === undefined) return undefined;
         const webGuiUrl = webGuiSessionUrl(dispatchSessionId);
@@ -350,7 +363,15 @@ export function apply(ctx: Context, config?: unknown): void {
     'session_create',
     'session_send',
   ]);
-  ctx.on('agent/pre-step', async ({ agent }, next) => {
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const { agent } = payload;
+    const preSessionId = agent.session?.id;
+    const modelSelection = (
+      payload as { modelSelection?: { model?: unknown; reasoningEffort?: unknown } }
+    ).modelSelection;
+    if (typeof preSessionId === 'string' && preSessionId !== '' && modelSelection !== undefined) {
+      metrics.recordModelSelection(preSessionId, modelSelection);
+    }
     const decision = await next();
     if (decision.kind === 'reject') return decision;
     const sessionId = agent.session?.id;
@@ -379,6 +400,9 @@ export function apply(ctx: Context, config?: unknown): void {
           : undefined;
       const workerSessionId =
         typeof valueObj?.['sessionId'] === 'string' ? valueObj['sessionId'] : undefined;
+      if (workerSessionId !== undefined) {
+        syncLiveAgentModel(workerSessionId);
+      }
       const receipt = extractDispatchReceipt(
         exec.name,
         exec.arguments,
@@ -460,6 +484,7 @@ export function apply(ctx: Context, config?: unknown): void {
       kind === 'completed' ? 'completed' : kind === 'error' ? 'error' : 'aborted';
     sessions.clearTurnAnchor(sessionId);
     reactions.onTurnEnd(sessionId, outcome);
+    syncLiveAgentModel(sessionId);
     const persistWorkerMetrics = (): void => {
       const service = ctx.get('larkSuperAgent') as Partial<LarkSuperAgentService> | undefined;
       if (typeof service?.managedTask === 'function' && typeof service?.updateTask === 'function') {

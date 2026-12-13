@@ -311,9 +311,11 @@ describe('Card 2.0 UX 与跨重启遥测端到端集成测试', () => {
     expect(dispatchFooter.header.title.content).toContain('gemini-4-neon(high)');
     expect(dispatchFooter.header.title.content).toContain('dispatch · 第 2 轮 · 1 step · 累计 ¥');
     expect(dispatchFooter.elements[0]?.content).toContain(
-      `[在 Web GUI 中打开](http://127.0.0.1:28888/?session=${dispatchSessionId})`,
+      `[Web GUI](http://127.0.0.1:28888/?session=${dispatchSessionId})`,
     );
-    expect(dispatchFooter.elements[0]?.content).toContain('累计压缩 1 次（本轮已触发）');
+    expect(dispatchFooter.elements[0]?.content).toContain('compact ×1 (this turn)');
+    expect(dispatchFooter.elements[0]?.content).not.toContain('模型与推理');
+    expect(dispatchFooter.elements[0]?.content).not.toContain('工作区与会话');
 
     // 2) 重启后 Dispatch 向已持久化 Worker 执行 worker_send → 触发默认收起的派单回执卡
     // 先通过 turn/start 触发 Worker hydration（与真实发卡/事件路径一致）

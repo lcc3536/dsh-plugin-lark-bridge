@@ -71,8 +71,10 @@ export function extractDispatchReceipt(
   const model = nonEmptyStr(value['model']) ?? nonEmptyStr(args['model']) ?? observedModel;
   const reasoningEffort =
     nonEmptyStr(value['reasoningEffort']) ??
+    nonEmptyStr(value['reasoning_effort']) ??
     nonEmptyStr(args['effort']) ??
     nonEmptyStr(args['reasoningEffort']) ??
+    nonEmptyStr(args['reasoning_effort']) ??
     observedEffort;
   const agentPreset = nonEmptyStr(value['agentPreset']);
   const replyTo = nonEmptyStr(args['message_id']);
