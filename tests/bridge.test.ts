@@ -426,6 +426,7 @@ describe('EventBridge.handleEvent', () => {
         timestamp: String(Date.now() + 500),
         content: '评论',
         reply_to: 'om_forward',
+        root_id: 'om_forward',
       }),
     );
     await Promise.all([forward, comment]);
@@ -634,6 +635,7 @@ describe('EventBridge.handleEvent', () => {
         timestamp: String(base + 1_000),
         content: '先读评论',
         reply_to: 'om_forward',
+        root_id: 'om_forward',
       }),
     );
     await Promise.all([forward, comment]);

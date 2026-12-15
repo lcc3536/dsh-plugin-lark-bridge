@@ -744,7 +744,7 @@ describe('2. src/bridge.ts branch closure', () => {
     fakeChild3.emit('close', 0);
   });
 
-  it('covers create_time fallback, root_id clusterKeyOf, and drain hasRemainder recursion', async () => {
+  it('covers create_time fallback, thread_id clusterKeyOf, and drain hasRemainder recursion', async () => {
     const dir = createTempDir('bridge-drain-');
     const store = new StateStore(path.join(dir, 'state.json'));
     const injected: string[] = [];
@@ -766,13 +766,14 @@ describe('2. src/bridge.ts branch closure', () => {
     });
 
     const baseTs = String(Date.now() + 1000);
-    // Two messages in same window with different root_id (no thread_id) and using create_time
+    // Two messages in same window with different thread_id and using create_time
     await Promise.all([
       bridge.handleEvent({
         message_id: 'om_r_1',
         chat_type: 'p2p',
         sender_type: 'user',
         sender_id: 'ou_owner',
+        thread_id: 'omt_A',
         root_id: 'om_root_A',
         create_time: baseTs,
         content: 'first cluster',
@@ -782,6 +783,7 @@ describe('2. src/bridge.ts branch closure', () => {
         chat_type: 'p2p',
         sender_type: 'user',
         sender_id: 'ou_owner',
+        thread_id: 'omt_B',
         root_id: 'om_root_B',
         create_time: String(Number(baseTs) + 10),
         content: 'second cluster',

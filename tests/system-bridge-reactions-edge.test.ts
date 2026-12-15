@@ -203,6 +203,136 @@ describe('System Test: EventBridge 消费者容错重启 + 跨 Thread 分簇 + R
     bridge.stop();
   });
 
+  it('外层转发卡片 + 3s 内引用附言（带真实 root_id、无 thread_id）合批单次注入并省略引用块，且不同 thread_id 仍拆簇', async () => {
+    const events: BridgeEvent[] = [];
+    const injected: Array<{ text: string; ids: readonly string[] }> = [];
+
+    const reactionClient = {
+      addReaction: vi.fn(async () => 'rx_batch'),
+      deleteReaction: vi.fn(async () => {}),
+    };
+    const reactions = new MessageReactionTracker({
+      client: reactionClient,
+      logger: { info: () => {}, warn: () => {} },
+      queuedSyncDelayMs: 0,
+      retainTerminalMs: 50,
+    });
+
+    const cli = {
+      json: vi.fn(async () => ({
+        messages: [
+          {
+            message_id: 'om_mail_card_1',
+            msg_type: 'interactive',
+            content: '<card title="【请贵方确认】项目结算">邮件正文</card>',
+            create_time: '2026-12-15 02:23:46',
+            sender: { sender_type: 'user' },
+          },
+        ],
+      })),
+    };
+
+    const bridge = new EventBridge({
+      getCli: () => cli as never,
+      getAuth: () => READY_AUTH,
+      getWorkspaceReady: () => true,
+      store: mkStore(),
+      sessions: {
+        inject: vi.fn(async (text: string, ids: readonly string[]) => {
+          injected.push({ text, ids });
+          return { sessionId: 'sess-dispatch', created: false };
+        }),
+      } as never,
+      logger: { info: () => {}, warn: () => {} },
+      reactions,
+      onEvent: (e) => events.push(e),
+      messageWindowMs: 120,
+      mergeWindowMs: 3_000,
+    });
+
+    const base = Date.now() + 20_000;
+    // 场景 1：外层转发邮件卡片（无 thread_id / root_id）+ 167ms 后到达的引用附言（无 thread_id，但带真实飞书 root_id 与 reply_to）
+    const pCard = bridge.handleEvent({
+      message_id: 'om_mail_card_1',
+      chat_type: 'p2p',
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+      message_type: 'interactive',
+      content: '<card title="【请贵方确认】项目结算">邮件正文</card>',
+      timestamp: String(base),
+    });
+    const pComment = bridge.handleEvent({
+      message_id: 'om_mail_comment_2',
+      chat_type: 'p2p',
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+      message_type: 'text',
+      root_id: 'om_mail_card_1',
+      reply_to: 'om_mail_card_1',
+      content: '看下这封邮件，我该怎么措辞',
+      timestamp: String(base + 167),
+    });
+    await Promise.all([pCard, pComment]);
+
+    // 断言：合并为单次 inject 投递进入同一轮次，且第 2 条触发 omitQuote（不含 <quote 块）
+    expect(injected).toHaveLength(1);
+    expect(injected[0]!.ids).toEqual(['om_mail_card_1', 'om_mail_comment_2']);
+    const batchText = injected[0]!.text;
+    expect(batchText.match(/<lark-message /g)).toHaveLength(2);
+    expect(batchText.indexOf('om_mail_card_1')).toBeLessThan(
+      batchText.indexOf('om_mail_comment_2'),
+    );
+    expect(batchText).toContain('reply_to="om_mail_card_1"');
+    expect(batchText).not.toContain('root_id=');
+    expect(batchText).not.toContain('<quote');
+    expect(events.filter((e) => e.type === 'msg.delivered').map((e) => e.messageId)).toEqual([
+      'om_mail_card_1',
+      'om_mail_comment_2',
+    ]);
+    expect(reactions.getState('om_mail_card_1')).toBe('QUEUED');
+    expect(reactions.getState('om_mail_comment_2')).toBe('QUEUED');
+
+    // 场景 2：同窗 3s 内不同 thread_id 的两条消息仍必须拆簇为 2 次独立注入
+    const threadBase = base + 10_000;
+    const pThreadA = bridge.handleEvent({
+      message_id: 'om_thread_a_1',
+      chat_type: 'p2p',
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+      message_type: 'text',
+      thread_id: 'omt_alpha',
+      root_id: 'om_root_alpha',
+      reply_to: 'om_root_alpha',
+      content: '话题 A 跟进',
+      timestamp: String(threadBase),
+    });
+    const pThreadB = bridge.handleEvent({
+      message_id: 'om_thread_b_1',
+      chat_type: 'p2p',
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+      message_type: 'text',
+      thread_id: 'omt_beta',
+      root_id: 'om_root_beta',
+      reply_to: 'om_root_beta',
+      content: '话题 B 跟进',
+      timestamp: String(threadBase + 200),
+    });
+    await Promise.all([pThreadA, pThreadB]);
+
+    expect(injected).toHaveLength(3);
+    expect(injected[1]!.ids).toEqual(['om_thread_a_1']);
+    expect(injected[1]!.text).toContain('thread_id="omt_alpha"');
+    expect(injected[1]!.text).toContain('root_id="om_root_alpha"');
+    expect(injected[2]!.ids).toEqual(['om_thread_b_1']);
+    expect(injected[2]!.text).toContain('thread_id="omt_beta"');
+    expect(injected[2]!.text).toContain('root_id="om_root_beta"');
+
+    await reactions.flush();
+    reactions.dispose();
+    bridge.stop();
+  });
+
   it('MessageReactionTracker：QUEUED 防抖、add/delete 失败容错、会话归档取消、终态自动清理定时器', async () => {
     vi.useFakeTimers();
     const rxEvents: ReactionEvent[] = [];

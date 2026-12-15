@@ -144,13 +144,10 @@ export function rootIdOf(event: FeishuEvent): string {
   return typeof event.root_id === 'string' ? event.root_id.trim() : '';
 }
 
-/** 返回消息归簇键：同 Thread 归同一簇，不同 Thread 或外层消息独立成簇。 */
+/** 返回消息归簇键：同 Thread 归同一簇，外层消息（含无 thread_id 的普通引用回复）统一归为外层簇。 */
 function clusterKeyOf(event: FeishuEvent): string {
   const tid = threadIdOf(event);
-  if (tid !== '') return `thread:${tid}`;
-  const rid = rootIdOf(event);
-  if (rid !== '') return `root:${rid}`;
-  return '';
+  return tid !== '' ? `thread:${tid}` : '';
 }
 
 /**
