@@ -35,8 +35,12 @@ export interface TurnMetricsSnapshot {
   readonly cacheHitRate?: number;
   /** 本轮人民币费用（¥），模型已定价时存在。 */
   readonly costCny?: number;
+  /** 本轮是否存在未收录单价的模型步骤。 */
+  readonly hasUnpricedStep?: boolean;
   /** 会话累计人民币费用（¥），至少有一步已定价时存在。 */
   readonly cumulativeCostCny?: number;
+  /** 会话累计中是否存在未收录单价的模型步骤。 */
+  readonly hasUnpricedCumulative?: boolean;
   readonly durationMs: number;
   readonly steps: number;
   readonly llmMs: number;
@@ -106,6 +110,7 @@ interface ActiveTurnState {
   outputTokens: number;
   costCny: number;
   hasPricedStep: boolean;
+  hasUnpricedStep: boolean;
   steps: number;
   llmMs: number;
   openTools: Map<string, { name: string; startTime: number }>;
@@ -130,11 +135,41 @@ export interface PersistedSessionMetrics {
   readonly lastReasoningEffort?: string;
 }
 
+/** 供历史回放器传入的单条会话事件最小结构。 */
+export interface SessionEventLike {
+  readonly type: string;
+  readonly time?: number;
+  readonly data?: unknown;
+}
+
+/** 从历史 `session.v4.jsonl.zstd` 权威回放产出的会话基线数据。 */
+export interface SessionBackfillData {
+  readonly turns: number;
+  readonly cumulativeCostCny?: number;
+  readonly hasCumulativeCost: boolean;
+  readonly hasUnpricedCumulative: boolean;
+  readonly compactionCount: number;
+  readonly contextWindow?: number;
+  readonly lastModel?: string;
+  readonly lastReasoningEffort?: string;
+  readonly lastCompleted?: TurnMetricsSnapshot;
+  /** 从历史 `subagent/catalog` 还原的子代理父子拓扑，供重启后继续实时滚存存量子代理费用。 */
+  readonly subagentLinks?: readonly { readonly childId: string; readonly parentId: string }[];
+}
+
 interface SessionMetricsState {
   turns: number;
   cumulativeCostCny: number;
   hasCumulativeCost: boolean;
+  hasUnpricedCumulative: boolean;
+  /** 仅记录本进程内通过 live 事件新产生的累计费用，用于异步历史回填完成时精确叠加而不重复计数。 */
+  liveCostCny: number;
+  liveTurns: number;
+  liveCompactions: number;
+  /** 本进程首次观测到该会话实时计费/轮次事件的时间戳（epoch ms），供历史回填截断防双算。 */
+  firstLiveEventTime?: number | undefined;
   hydrated?: boolean | undefined;
+  backfilled?: boolean | undefined;
   /** 是否已从 DSH `turn/start` 观测到会话级权威 `data.turn` 编号。 */
   hasExplicitTurn?: boolean | undefined;
   compactionCount: number;
@@ -217,8 +252,10 @@ export function formatDuration(ms: number): string {
 /** `TurnMetricsCollector` 配置选项。 */
 export interface TurnMetricsCollectorOptions {
   readonly pricing: PricingCatalog;
-  readonly isDispatchSession: (sessionId: string) => boolean;
+  readonly isDispatchSession?: (sessionId: string) => boolean;
   readonly now?: () => number;
+  /** 每次 `assistant/message`（含子代理费用归集）更新会话账单时触发，用于防抖增量落盘。 */
+  readonly onAssistantMessage?: (sessionId: string) => void;
 }
 
 /**
@@ -228,17 +265,114 @@ export class TurnMetricsCollector {
   private readonly pricing: PricingCatalog;
   private readonly isDispatchSession: (sessionId: string) => boolean;
   private readonly now: () => number;
+  private readonly onAssistantMessage: ((sessionId: string) => void) | undefined;
   private readonly sessions = new Map<string, SessionMetricsState>();
+  /** 子代理会话 ID → 直接父会话 ID（由 `subagent/catalog` 维护，用于实时费用归集）。 */
+  private readonly childToParent = new Map<string, string>();
 
   constructor(options: TurnMetricsCollectorOptions) {
     this.pricing = options.pricing;
-    this.isDispatchSession = options.isDispatchSession;
+    this.isDispatchSession = options.isDispatchSession ?? (() => false);
     this.now = options.now ?? (() => Date.now());
+    this.onAssistantMessage = options.onAssistantMessage;
   }
 
   /** 判断会话是否已从持久化台账注入过基线遥测。 */
   isHydrated(sessionId: string): boolean {
     return this.sessions.get(sessionId)?.hydrated === true;
+  }
+
+  /** 判断会话是否已完成历史日志文件权威回填。 */
+  isBackfilled(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.backfilled === true;
+  }
+
+  /** 返回本进程首次观测到该会话实时计费/轮次事件的时间戳（epoch ms），供历史日志回填截断防双算。 */
+  firstLiveEventTime(sessionId: string): number | undefined {
+    return this.sessions.get(sessionId)?.firstLiveEventTime;
+  }
+
+  /** 标记该会话已完成回填尝试（如磁盘尚无日志时避免重复扫描）。 */
+  markBackfilled(sessionId: string): void {
+    this.ensureSession(sessionId).backfilled = true;
+  }
+
+  /**
+   * 合并来自 `session.v4.jsonl.zstd` 的权威历史回填结果，同时保留本进程中已经发生的 live 增量，
+   * 既彻底消除累计费用偏差与 `0ms` 占位行，又保证并发 live 事件零丢失、零重复叠加。
+   */
+  applyBackfill(sessionId: string, backfill: SessionBackfillData): void {
+    const state = this.ensureSession(sessionId);
+    if (state.backfilled === true) return;
+    state.backfilled = true;
+    state.hydrated = true;
+
+    if (backfill.subagentLinks !== undefined) {
+      for (const link of backfill.subagentLinks) {
+        if (link.childId !== '' && link.parentId !== '' && link.childId !== link.parentId) {
+          this.childToParent.set(link.childId, link.parentId);
+        }
+      }
+    }
+
+    const mergedTurns =
+      state.hasExplicitTurn === true
+        ? Math.max(state.turns, backfill.turns)
+        : Math.max(state.turns, backfill.turns + state.liveTurns);
+    state.turns = mergedTurns;
+
+    if (backfill.hasCumulativeCost && backfill.cumulativeCostCny !== undefined) {
+      state.cumulativeCostCny = backfill.cumulativeCostCny + state.liveCostCny;
+      state.hasCumulativeCost = true;
+    }
+    if (backfill.hasUnpricedCumulative) {
+      state.hasUnpricedCumulative = true;
+    }
+    state.compactionCount = Math.max(
+      state.compactionCount,
+      backfill.compactionCount + state.liveCompactions,
+    );
+    if (state.contextWindow === undefined && backfill.contextWindow !== undefined) {
+      state.contextWindow = backfill.contextWindow;
+    }
+    if (state.lastModel === undefined && backfill.lastModel !== undefined) {
+      state.lastModel = backfill.lastModel;
+    }
+    if (state.lastReasoningEffort === undefined && backfill.lastReasoningEffort !== undefined) {
+      state.lastReasoningEffort = backfill.lastReasoningEffort;
+    }
+    if (state.active !== undefined) {
+      state.active.turn = Math.max(state.active.turn, state.turns);
+      if (state.active.model === undefined && state.lastModel !== undefined) {
+        state.active.model = state.lastModel;
+      }
+      if (state.active.reasoningEffort === undefined && state.lastReasoningEffort !== undefined) {
+        state.active.reasoningEffort = state.lastReasoningEffort;
+      }
+    }
+    if (state.lastCompleted === undefined && backfill.lastCompleted !== undefined) {
+      state.lastCompleted = {
+        ...backfill.lastCompleted,
+        role: this.isDispatchSession(sessionId) ? 'dispatch' : 'worker',
+        turn: Math.max(backfill.lastCompleted.turn, state.turns),
+        ...(state.hasCumulativeCost ? { cumulativeCostCny: state.cumulativeCostCny } : {}),
+        ...(state.hasUnpricedCumulative ? { hasUnpricedCumulative: true } : {}),
+      };
+    } else if (state.lastCompleted !== undefined) {
+      state.lastCompleted = {
+        ...state.lastCompleted,
+        turn: Math.max(state.lastCompleted.turn, state.turns),
+        ...(state.hasCumulativeCost ? { cumulativeCostCny: state.cumulativeCostCny } : {}),
+        ...(state.hasUnpricedCumulative ? { hasUnpricedCumulative: true } : {}),
+        ...(state.lastCompleted.model === undefined && state.lastModel !== undefined
+          ? { model: state.lastModel }
+          : {}),
+        ...(state.lastCompleted.reasoningEffort === undefined &&
+        state.lastReasoningEffort !== undefined
+          ? { reasoningEffort: state.lastReasoningEffort }
+          : {}),
+      };
+    }
   }
 
   /**
@@ -372,6 +506,16 @@ export class TurnMetricsCollector {
     const time = positiveNum(event['time']) ?? this.now();
     const data = asRecord(event['data']);
     const state = this.ensureSession(sessionId);
+    if (
+      state.firstLiveEventTime === undefined &&
+      (type === 'turn/start' ||
+        type === 'step/start' ||
+        type === 'assistant/message' ||
+        type === 'turn/end' ||
+        type === 'compaction/end')
+    ) {
+      state.firstLiveEventTime = time;
+    }
 
     switch (type) {
       case 'request/context': {
@@ -407,11 +551,31 @@ export class TurnMetricsCollector {
         }
         return;
       }
+      case 'subagent/catalog': {
+        const registerChild = (raw: unknown): void => {
+          const cid = nonEmptyStr(raw);
+          if (cid !== undefined && cid !== sessionId && !this.isAncestorOf(cid, sessionId)) {
+            this.childToParent.set(cid, sessionId);
+          }
+        };
+        registerChild(data?.['childId']);
+        registerChild(data?.['childSessionId']);
+        if (Array.isArray(data?.['agents'])) {
+          for (const item of data['agents']) {
+            const rec = asRecord(item);
+            if (rec !== undefined) {
+              registerChild(rec['sessionId'] ?? rec['childId']);
+            }
+          }
+        }
+        return;
+      }
       case 'turn/start': {
         const explicitTurn = positiveNum(data?.['turn']);
         if (explicitTurn !== undefined) state.hasExplicitTurn = true;
         const turnNum = explicitTurn ?? state.turns + 1;
         state.turns = Math.max(state.turns, Math.floor(turnNum));
+        state.liveTurns += 1;
         state.active = this.createActiveTurn(state, time);
         return;
       }
@@ -470,11 +634,18 @@ export class TurnMetricsCollector {
               active.costCny += cost.costCny;
               active.hasPricedStep = true;
               state.cumulativeCostCny += cost.costCny;
+              state.liveCostCny += cost.costCny;
               state.hasCumulativeCost = true;
               if (cost.longContext) active.longContextTriggered = true;
+              this.rollupSubagentCost(sessionId, cost.costCny, false);
+            } else {
+              active.hasUnpricedStep = true;
+              state.hasUnpricedCumulative = true;
+              this.rollupSubagentCost(sessionId, 0, true);
             }
           }
         }
+        this.onAssistantMessage?.(sessionId);
         return;
       }
       case 'tool/call': {
@@ -517,6 +688,7 @@ export class TurnMetricsCollector {
       }
       case 'compaction/end': {
         state.compactionCount += 1;
+        state.liveCompactions += 1;
         if (state.active !== undefined) state.active.compactedThisTurn = true;
         return;
       }
@@ -569,6 +741,7 @@ export class TurnMetricsCollector {
         cacheWriteTokens: 0,
         outputTokens: 0,
         ...(state.hasCumulativeCost ? { cumulativeCostCny: state.cumulativeCostCny } : {}),
+        ...(state.hasUnpricedCumulative ? { hasUnpricedCumulative: true } : {}),
         durationMs: 0,
         steps: 0,
         llmMs: 0,
@@ -610,6 +783,63 @@ export class TurnMetricsCollector {
     return state?.active?.reasoningEffort ?? state?.lastReasoningEffort;
   }
 
+  /** 判断 `candidateAncestor` 是否已在 `node` 的父链中，避免写入反向环边。 */
+  private isAncestorOf(candidateAncestor: string, node: string): boolean {
+    let cursor = this.childToParent.get(node);
+    const seen = new Set<string>([node]);
+    while (cursor !== undefined) {
+      if (cursor === candidateAncestor) return true;
+      if (seen.has(cursor)) return false;
+      seen.add(cursor);
+      cursor = this.childToParent.get(cursor);
+    }
+    return false;
+  }
+
+  /** 沿 `subagent/catalog` 链向上查找顶层父会话（带环路保护）。 */
+  private rootParentOf(sessionId: string): string | undefined {
+    let cursor = this.childToParent.get(sessionId);
+    if (cursor === undefined) return undefined;
+    const seen = new Set<string>([sessionId]);
+    while (cursor !== undefined) {
+      if (seen.has(cursor)) return undefined;
+      seen.add(cursor);
+      const next = this.childToParent.get(cursor);
+      if (next === undefined) return cursor;
+      cursor = next;
+    }
+    return undefined;
+  }
+
+  /** 将子代理会话的单步费用实时归集到顶层父会话的当前轮次与累计费用。 */
+  private rollupSubagentCost(childSessionId: string, costCny: number, unpriced: boolean): void {
+    const parentId = this.rootParentOf(childSessionId);
+    if (parentId === undefined) return;
+    const parent = this.ensureSession(parentId);
+    if (unpriced) {
+      parent.hasUnpricedCumulative = true;
+      if (parent.active !== undefined) parent.active.hasUnpricedStep = true;
+      if (parent.lastCompleted !== undefined && parent.active === undefined) {
+        parent.lastCompleted = { ...parent.lastCompleted, hasUnpricedCumulative: true };
+      }
+      this.onAssistantMessage?.(parentId);
+      return;
+    }
+    parent.cumulativeCostCny += costCny;
+    parent.liveCostCny += costCny;
+    parent.hasCumulativeCost = true;
+    if (parent.active !== undefined) {
+      parent.active.costCny += costCny;
+      parent.active.hasPricedStep = true;
+    } else if (parent.lastCompleted !== undefined) {
+      parent.lastCompleted = {
+        ...parent.lastCompleted,
+        cumulativeCostCny: parent.cumulativeCostCny,
+      };
+    }
+    this.onAssistantMessage?.(parentId);
+  }
+
   private ensureSession(sessionId: string): SessionMetricsState {
     let state = this.sessions.get(sessionId);
     if (state === undefined) {
@@ -617,6 +847,10 @@ export class TurnMetricsCollector {
         turns: 0,
         cumulativeCostCny: 0,
         hasCumulativeCost: false,
+        hasUnpricedCumulative: false,
+        liveCostCny: 0,
+        liveTurns: 0,
+        liveCompactions: 0,
         compactionCount: 0,
       };
       this.sessions.set(sessionId, state);
@@ -638,6 +872,7 @@ export class TurnMetricsCollector {
       outputTokens: 0,
       costCny: 0,
       hasPricedStep: false,
+      hasUnpricedStep: false,
       steps: 0,
       llmMs: 0,
       openTools: new Map(),
@@ -656,6 +891,7 @@ export class TurnMetricsCollector {
   private ensureActiveTurn(state: SessionMetricsState, time: number): ActiveTurnState {
     if (state.active === undefined) {
       state.turns += 1;
+      state.liveTurns += 1;
       state.active = this.createActiveTurn(state, time);
     }
     return state.active;
@@ -705,7 +941,9 @@ export class TurnMetricsCollector {
       outputTokens: turn.outputTokens,
       ...(cacheHitRate === undefined ? {} : { cacheHitRate }),
       ...(turn.hasPricedStep ? { costCny: turn.costCny } : {}),
+      ...(turn.hasUnpricedStep ? { hasUnpricedStep: true } : {}),
       ...(state.hasCumulativeCost ? { cumulativeCostCny: state.cumulativeCostCny } : {}),
+      ...(state.hasUnpricedCumulative ? { hasUnpricedCumulative: true } : {}),
       durationMs,
       steps: turn.steps,
       llmMs: turn.llmMs,
@@ -853,9 +1091,17 @@ export function formatMetricsBlock(
     primaryParts.push(`${Math.round(snapshot.cacheHitRate * 100)}% cache`);
   }
   if (snapshot.costCny !== undefined) {
-    primaryParts.push(formatCny(snapshot.costCny));
+    primaryParts.push(
+      snapshot.hasUnpricedStep === true
+        ? `${formatCny(snapshot.costCny)}+未定价`
+        : formatCny(snapshot.costCny),
+    );
+  } else if (snapshot.hasUnpricedStep === true) {
+    primaryParts.push('未定价');
   }
-  primaryParts.push(formatDuration(snapshot.durationMs));
+  if (snapshot.steps > 0 || snapshot.durationMs > 0) {
+    primaryParts.push(formatDuration(snapshot.durationMs));
+  }
   const primaryLine = primaryParts.join(' · ');
 
   const identityLabel =
@@ -870,11 +1116,13 @@ export function formatMetricsBlock(
     secondParts.push(`ctx ${snapshot.contextPercent}%`);
   }
   if (snapshot.cumulativeCostCny !== undefined) {
-    secondParts.push(`累计 ${formatCny(snapshot.cumulativeCostCny)}`);
-  }
-  const statusLabel = meta?.statusLabel?.trim() ?? '';
-  if (statusLabel !== '') {
-    secondParts.push(statusLabel);
+    secondParts.push(
+      snapshot.hasUnpricedCumulative === true
+        ? `累计 ${formatCny(snapshot.cumulativeCostCny)}+未定价`
+        : `累计 ${formatCny(snapshot.cumulativeCostCny)}`,
+    );
+  } else if (snapshot.hasUnpricedCumulative === true) {
+    secondParts.push('累计 未定价');
   }
   const workerLine = secondParts.join(' · ');
 

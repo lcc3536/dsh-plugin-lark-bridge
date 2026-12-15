@@ -3,6 +3,7 @@
  * 装配鉴权、事件桥、会话、通知工具与浏览器路由。
  */
 
+import { basename } from 'node:path';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-storage-domain';
 import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace';
@@ -16,7 +17,12 @@ import { extractDispatchReceipt, sendDispatchReceipt } from './dispatch-receipt.
 import type { LarkSuperAgentService, WorkspaceRegistryLike } from './lark-super-agent/api.ts';
 import { AutoArchiveScheduler } from './lark-super-agent/auto-archive.ts';
 import { larkLastCreatedAtOf, larkMessageIdsOf } from './message.ts';
-import { findTaskByThreadOrRoot, readActiveTasks, resolveTask } from './notify-tasks.ts';
+import {
+  findTaskByThreadOrRoot,
+  type ResolvedTask,
+  readActiveTasks,
+  resolveTask,
+} from './notify-tasks.ts';
 import { LOG_RETENTION_DAYS, logDirForWorkspace, ObservabilityLogger } from './observability.ts';
 import { createHybridReactionClient } from './openapi-reactions.ts';
 import { PricingCatalog } from './pricing.ts';
@@ -28,10 +34,15 @@ import {
 import { installReminderGuard } from './reminder.ts';
 import { RestartRecoveryScheduler, type SessionPersistenceLike } from './restart-recovery.ts';
 import { type ConnectionLike, registerRoutes, type WebServerLike } from './routes.ts';
+import { backfillSessionFromDisk } from './session-log-backfill.ts';
 import { SessionManager } from './sessions.ts';
 import { StateStore } from './state.ts';
 import { buildNotifyTool } from './tools.ts';
-import { formatMetricsBlock, TurnMetricsCollector } from './turn-metrics.ts';
+import {
+  formatMetricsBlock,
+  type NotifyMetricsBlock,
+  TurnMetricsCollector,
+} from './turn-metrics.ts';
 import type { Agent, Context } from './types.ts';
 import { describeError } from './utils.ts';
 import { WorkspaceSelection } from './workspace.ts';
@@ -48,6 +59,56 @@ export const inject = ['tools', 'agents', 'webServer', 'workspaceRegistry'];
  * 插件启用时调用：读取配置、装配服务、注册工具与路由、启动鉴权检查。
  * 配置字段均为热重载引用，保存后更新配置并重新检测。
  */
+const BACKFILL_EMPTY_RETRY_MS = 3_000;
+const FOOTER_BACKFILL_TIMEOUT_MS = 1_500;
+
+/** 等待异步任务完成，超时后静默放行而不取消后台任务。 */
+async function waitWithTimeout(task: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      task,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * 从注入到 Dispatch 本轮的消息中提取 `<task_session_message>` 上报来源的 workerId。
+ * 兼容真实 XML 属性 `taskid`（`blocks.ts` 权威格式）以及历史/别名 `task_id` / `worker_id`。
+ */
+export function extractReportWorkerIds(message: unknown): string[] {
+  const ids: string[] = [];
+  const scanText = (text: string): void => {
+    for (const match of text.matchAll(
+      /<task_session_message\b[^>]*(?:taskid|task_id|worker_id)=["']([^"']+)["'][^>]*>/gi,
+    )) {
+      const id = match[1]?.trim();
+      if (id !== undefined && id !== '') ids.push(id);
+    }
+  };
+  const record =
+    typeof message === 'object' && message !== null
+      ? (message as Record<string, unknown>)
+      : undefined;
+  const content = record?.['content'];
+  if (typeof content === 'string') {
+    scanText(content);
+  } else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (typeof part === 'object' && part !== null) {
+        const text = (part as Record<string, unknown>)['text'];
+        if (typeof text === 'string') scanText(text);
+      }
+    }
+  }
+  return ids;
+}
+
 export function apply(ctx: Context, config?: unknown): void {
   let current: Readonly<PluginConfig> = readConfig(config);
   ctx.logger.info(`[${PLUGIN_LABEL}] apply`);
@@ -61,12 +122,72 @@ export function apply(ctx: Context, config?: unknown): void {
   });
   const pricing = new PricingCatalog();
   pricing.maybeRefresh();
+  const backfillPromises = new Map<string, Promise<void>>();
+  const backfillRetryAfter = new Map<string, number>();
+  const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const turnReportWorkers = new Map<string, Set<string>>();
+  let scheduleIncrementalPersist: (sessionId: string) => void = () => undefined;
+
   const metrics = new TurnMetricsCollector({
     pricing,
     isDispatchSession: (sessionId) => store.current.sessionId === sessionId,
+    onAssistantMessage: (sessionId) => scheduleIncrementalPersist(sessionId),
   });
+  ctx.effect(
+    () => () => {
+      for (const timer of persistTimers.values()) clearTimeout(timer);
+      persistTimers.clear();
+      turnReportWorkers.clear();
+      backfillRetryAfter.clear();
+    },
+    `${PLUGIN_LABEL}: metrics incremental persist`,
+  );
+
+  /**
+   * 单飞异步从 `session.v4.jsonl.zstd` 回填权威历史累计花费、轮次与最近一轮完整快照（按 firstLiveEventTime 截断防双算）。
+   * 若磁盘日志尚未 flush 或暂未找到，不永久锁死 `backfilled`，仅设置短冷却以便后续重试。
+   */
+  const ensureBackfilled = (sessionId: string, isDispatch: boolean): Promise<void> => {
+    if (metrics.isBackfilled(sessionId)) return Promise.resolve();
+    const existing = backfillPromises.get(sessionId);
+    if (existing !== undefined) return existing;
+    const retryAfter = backfillRetryAfter.get(sessionId);
+    if (retryAfter !== undefined && Date.now() < retryAfter) return Promise.resolve();
+    const cutoffTimeMs = metrics.firstLiveEventTime(sessionId);
+    const task = backfillSessionFromDisk(sessionId, {
+      pricing,
+      isDispatch,
+      ...(cutoffTimeMs === undefined ? {} : { cutoffTimeMs }),
+    })
+      .then((backfill) => {
+        if (backfill !== undefined) {
+          backfillRetryAfter.delete(sessionId);
+          metrics.applyBackfill(sessionId, backfill);
+          // 权威历史回填完成后异步触发一次防抖落盘，防止崩溃后旧台账落后于磁盘日志。
+          scheduleIncrementalPersist(sessionId);
+        } else {
+          backfillRetryAfter.set(sessionId, Date.now() + BACKFILL_EMPTY_RETRY_MS);
+        }
+      })
+      .catch(() => {
+        backfillRetryAfter.set(sessionId, Date.now() + BACKFILL_EMPTY_RETRY_MS);
+      })
+      .finally(() => {
+        backfillPromises.delete(sessionId);
+      });
+    backfillPromises.set(sessionId, task);
+    return task;
+  };
+
   void store.load().then((state) => {
-    if (state.sessionId !== null) observability.markDispatchSession(state.sessionId);
+    if (state.sessionId !== null) {
+      observability.markDispatchSession(state.sessionId);
+      if (state.dispatchMetrics !== undefined) {
+        metrics.hydrateSession(state.sessionId, state.dispatchMetrics);
+      }
+      // 后台预热 Dispatch 历史日志回填，避免重启后首张飞书卡片同步阻塞等待解压。
+      void ensureBackfilled(state.sessionId, true);
+    }
   });
   ctx.effect(
     () => observability.attachCordisLogger(ctx.logger),
@@ -275,53 +396,149 @@ export function apply(ctx: Context, config?: unknown): void {
       metrics.recordModelSelection(sessionId, currentSelection, false);
     }
   };
+
+  /** 将指定会话的权威遥测基线持久化到 state.json（Dispatch）或台账（Worker）。 */
+  const persistSessionMetricsNow = async (sessionId: string): Promise<void> => {
+    syncLiveAgentModel(sessionId);
+    const persistWorker = async (): Promise<boolean> => {
+      const service = ctx.get('larkSuperAgent') as Partial<LarkSuperAgentService> | undefined;
+      if (typeof service?.managedTask !== 'function' || typeof service?.updateTask !== 'function') {
+        return false;
+      }
+      const task = await service.managedTask(sessionId);
+      if (task === undefined) return false;
+      metrics.hydrateSession(sessionId, task);
+      const persisted = metrics.persistedMetrics(sessionId);
+      if (persisted === undefined) return true;
+      await service.updateTask({ taskId: task.id, ...persisted });
+      return true;
+    };
+    if (store.current.sessionId !== null && sessionId !== store.current.sessionId) {
+      await persistWorker().catch(() => undefined);
+      return;
+    }
+    if (store.current.sessionId === null) {
+      const handledByWorker = await persistWorker().catch(() => false);
+      if (handledByWorker) return;
+    }
+    try {
+      const state = await store.load();
+      if (state.sessionId !== sessionId) {
+        await persistWorker();
+        return;
+      }
+      if (state.dispatchMetrics !== undefined) {
+        metrics.hydrateSession(sessionId, state.dispatchMetrics);
+      }
+      const persisted = metrics.persistedMetrics(sessionId);
+      if (persisted === undefined) return;
+      await store.patch({ dispatchMetrics: persisted });
+    } catch {
+      await persistWorker().catch(() => undefined);
+    }
+  };
+
+  /** 按 `assistant/message` 触发 2s 防抖增量落盘，防止崩溃/重启蒸发正在执行轮次的费用。 */
+  scheduleIncrementalPersist = (sessionId: string): void => {
+    const existing = persistTimers.get(sessionId);
+    if (existing !== undefined) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      persistTimers.delete(sessionId);
+      void persistSessionMetricsNow(sessionId).catch(() => undefined);
+    }, 2_000);
+    persistTimers.set(sessionId, timer);
+  };
+
+  /**
+   * 卡片尾部遥测唯一渲染入口：4 种场景（Worker 上报转达、Topic 内 Dispatch 直回、
+   * 外层 P2P Dispatch 回复、派单回执）100% 走同一段逻辑，产出完全一致的 2 行 + 可展开纯值详情。
+   */
+  const renderSessionFooter = async (
+    sessionId: string | undefined,
+    knownWorker?: ResolvedTask,
+  ): Promise<NotifyMetricsBlock | undefined> => {
+    if (sessionId === undefined || sessionId === '') return undefined;
+    pricing.maybeRefresh();
+    const isDispatch = store.current.sessionId === sessionId;
+    let worker = knownWorker?.sessionId === sessionId ? knownWorker : undefined;
+    if (isDispatch) {
+      if (!metrics.isHydrated(sessionId) && store.current.dispatchMetrics !== undefined) {
+        metrics.hydrateSession(sessionId, store.current.dispatchMetrics);
+      }
+    } else {
+      if (worker === undefined) {
+        const service = ctx.get('larkSuperAgent') as Partial<LarkSuperAgentService> | undefined;
+        if (typeof service?.managedTask === 'function') {
+          try {
+            const found = await service.managedTask(sessionId);
+            if (found !== undefined) {
+              worker = {
+                id: found.id,
+                sessionId: found.sessionId,
+                title: found.title ?? '',
+                ...(found.workspaceId === undefined || found.workspaceId === null
+                  ? {}
+                  : { workspaceId: found.workspaceId }),
+                ...(found.rootMessageId === undefined
+                  ? {}
+                  : { rootMessageId: found.rootMessageId }),
+                ...(found.threadId === undefined ? {} : { threadId: found.threadId }),
+                ...(found.turns === undefined ? {} : { turns: found.turns }),
+                ...(found.cumulativeCostCny === undefined
+                  ? {}
+                  : { cumulativeCostCny: found.cumulativeCostCny }),
+                ...(found.lastModel === undefined ? {} : { lastModel: found.lastModel }),
+                ...(found.lastReasoningEffort === undefined
+                  ? {}
+                  : { lastReasoningEffort: found.lastReasoningEffort }),
+              };
+            }
+          } catch {
+            // 降级继续
+          }
+        }
+      }
+      if (worker !== undefined) {
+        metrics.hydrateSession(sessionId, worker);
+      }
+    }
+    await waitWithTimeout(ensureBackfilled(sessionId, isDispatch), FOOTER_BACKFILL_TIMEOUT_MS);
+    syncLiveAgentModel(sessionId);
+    const snap = metrics.snapshot(sessionId);
+    if (snap === undefined) return undefined;
+
+    const identity = isDispatch ? 'dispatch' : (worker?.id ?? sessionId);
+    const workspaceId = isDispatch
+      ? current.workspaceRoot
+        ? basename(current.workspaceRoot)
+        : undefined
+      : worker?.workspaceId;
+    const webGuiUrl = webGuiSessionUrl(sessionId);
+    return formatMetricsBlock(snap, {
+      label: identity,
+      ...(workspaceId === undefined ? {} : { workspaceId }),
+      sessionId,
+      ...(webGuiUrl === undefined ? {} : { webGuiUrl }),
+    });
+  };
+
   const notifyTool = buildNotifyTool({
     getCli: () => cli,
     getOwner: () => auth.current.ownerOpenId,
     resolveTask: (taskId) => resolveTask(taskId),
-    resolveMetrics: ({ dispatchSessionId, worker }) => {
-      pricing.maybeRefresh();
-      if (worker !== undefined) {
-        metrics.hydrateSession(worker.sessionId, worker);
-        syncLiveAgentModel(worker.sessionId);
-        const snap = metrics.snapshot(worker.sessionId);
-        if (snap === undefined) return undefined;
-        const statusLabel =
-          worker.archived === true
-            ? '已归档'
-            : snap.endReason === undefined
-              ? '执行中'
-              : snap.endReason === 'completed'
-                ? '待命'
-                : '异常';
-        const webGuiUrl = webGuiSessionUrl(worker.sessionId);
-        return formatMetricsBlock(snap, {
-          workerId: worker.id,
-          statusLabel,
-          ...(worker.workspaceId === undefined ? {} : { workspaceId: worker.workspaceId }),
-          sessionId: worker.sessionId,
-          ...(webGuiUrl === undefined ? {} : { webGuiUrl }),
-        });
+    resolveMetrics: ({ dispatchSessionId, worker, fromWorker }) => {
+      // 归属解耦：仅当显式声明 from_worker=true，或本轮 Dispatch 确由该 Worker 的
+      // <task_session_message> 触发且未显式关闭 from_worker 时，归属 Worker；其余一律归属 Dispatch。
+      const isWorkerReport =
+        worker !== undefined &&
+        (fromWorker === true ||
+          (fromWorker !== false &&
+            dispatchSessionId !== undefined &&
+            turnReportWorkers.get(dispatchSessionId)?.has(worker.id) === true));
+      if (isWorkerReport && worker !== undefined) {
+        return renderSessionFooter(worker.sessionId, worker);
       }
-      if (dispatchSessionId !== undefined) {
-        if (
-          !metrics.isHydrated(dispatchSessionId) &&
-          store.current.sessionId === dispatchSessionId &&
-          store.current.dispatchMetrics !== undefined
-        ) {
-          metrics.hydrateSession(dispatchSessionId, store.current.dispatchMetrics);
-        }
-        syncLiveAgentModel(dispatchSessionId);
-        const snap = metrics.snapshot(dispatchSessionId);
-        if (snap === undefined) return undefined;
-        const webGuiUrl = webGuiSessionUrl(dispatchSessionId);
-        return formatMetricsBlock(snap, {
-          label: 'dispatch',
-          sessionId: dispatchSessionId,
-          ...(webGuiUrl === undefined ? {} : { webGuiUrl }),
-        });
-      }
-      return undefined;
+      return renderSessionFooter(dispatchSessionId);
     },
     isBridgeAgent,
     onCardSent: (messageId, meta) => cardIndex.record(messageId, meta),
@@ -384,6 +601,14 @@ export function apply(ctx: Context, config?: unknown): void {
       if (lastCreatedAt !== undefined) {
         sessions.recordTurnMessageAt(sessionId, lastCreatedAt);
       }
+      for (const reportWorkerId of extractReportWorkerIds(message)) {
+        let bucket = turnReportWorkers.get(sessionId);
+        if (bucket === undefined) {
+          bucket = new Set<string>();
+          turnReportWorkers.set(sessionId, bucket);
+        }
+        bucket.add(reportWorkerId);
+      }
     }
     return decision;
   });
@@ -413,19 +638,26 @@ export function apply(ctx: Context, config?: unknown): void {
         workerSessionId === undefined ? undefined : metrics.lastReasoningEffort(workerSessionId),
       );
       if (receipt !== undefined) {
-        void sendDispatchReceipt(
-          {
-            getCli: () => cli,
-            getOwner: () => auth.current.ownerOpenId,
-            resolveTask: (id) => resolveTask(id),
-            onCardSent: (messageId, meta) => cardIndex.record(messageId, meta),
-          },
-          receipt,
-        ).catch((error) => {
-          ctx.logger.warn(
-            `[${PLUGIN_LABEL}] failed to send dispatch receipt for ${receipt.workerId}: ${describeError(error)}`,
-          );
-        });
+        const dispatchId =
+          typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined;
+        void renderSessionFooter(dispatchId)
+          .then((footerMetrics) =>
+            sendDispatchReceipt(
+              {
+                getCli: () => cli,
+                getOwner: () => auth.current.ownerOpenId,
+                resolveTask: (id) => resolveTask(id),
+                onCardSent: (messageId, meta) => cardIndex.record(messageId, meta),
+              },
+              receipt,
+              footerMetrics,
+            ),
+          )
+          .catch((error) => {
+            ctx.logger.warn(
+              `[${PLUGIN_LABEL}] failed to send dispatch receipt for ${receipt.workerId}: ${describeError(error)}`,
+            );
+          });
       }
     }
     return next();
@@ -443,6 +675,8 @@ export function apply(ctx: Context, config?: unknown): void {
         : undefined;
     if (record.type === 'turn/start') {
       reactions.onTurnStart(sessionId);
+      // 轮次开始时后台静默预热历史日志回填，避免发卡阶段才首次扫盘解压。
+      void ensureBackfilled(sessionId, store.current.sessionId === sessionId);
       if (!metrics.isHydrated(sessionId)) {
         const hydrateWorker = (): void => {
           const service = ctx.get('larkSuperAgent') as Partial<LarkSuperAgentService> | undefined;
@@ -455,21 +689,22 @@ export function apply(ctx: Context, config?: unknown): void {
               .catch(() => undefined);
           }
         };
-        if (store.current.sessionId === null || sessionId === store.current.sessionId) {
-          void store
-            .load()
-            .then((state) => {
-              if (state.sessionId === sessionId) {
-                if (state.dispatchMetrics !== undefined) {
-                  metrics.hydrateSession(sessionId, state.dispatchMetrics);
-                }
-              } else {
-                hydrateWorker();
-              }
-            })
-            .catch(() => hydrateWorker());
+        if (store.current.sessionId !== null && sessionId === store.current.sessionId) {
+          if (store.current.dispatchMetrics !== undefined) {
+            metrics.hydrateSession(sessionId, store.current.dispatchMetrics);
+          }
         } else {
           hydrateWorker();
+          if (store.current.sessionId === null) {
+            void store
+              .load()
+              .then((state) => {
+                if (state.sessionId === sessionId && state.dispatchMetrics !== undefined) {
+                  metrics.hydrateSession(sessionId, state.dispatchMetrics);
+                }
+              })
+              .catch(() => undefined);
+          }
         }
       }
       return;
@@ -484,43 +719,13 @@ export function apply(ctx: Context, config?: unknown): void {
       kind === 'completed' ? 'completed' : kind === 'error' ? 'error' : 'aborted';
     sessions.clearTurnAnchor(sessionId);
     reactions.onTurnEnd(sessionId, outcome);
-    syncLiveAgentModel(sessionId);
-    const persistWorkerMetrics = (): void => {
-      const service = ctx.get('larkSuperAgent') as Partial<LarkSuperAgentService> | undefined;
-      if (typeof service?.managedTask === 'function' && typeof service?.updateTask === 'function') {
-        const updateTask = service.updateTask.bind(service);
-        void service
-          .managedTask(sessionId)
-          .then((task) => {
-            if (task === undefined) return;
-            // 先确保历史基线已回填（幂等），防止快轮次/报错轮次早于 turn/start 读盘完成而覆盖历史累计值。
-            metrics.hydrateSession(sessionId, task);
-            const persisted = metrics.persistedMetrics(sessionId);
-            if (persisted === undefined) return;
-            return updateTask({ taskId: task.id, ...persisted });
-          })
-          .catch(() => undefined);
-      }
-    };
-    if (store.current.sessionId === null || sessionId === store.current.sessionId) {
-      void store
-        .load()
-        .then((state) => {
-          if (state.sessionId !== sessionId) {
-            persistWorkerMetrics();
-            return;
-          }
-          if (state.dispatchMetrics !== undefined) {
-            metrics.hydrateSession(sessionId, state.dispatchMetrics);
-          }
-          const persisted = metrics.persistedMetrics(sessionId);
-          if (persisted === undefined) return;
-          return store.patch({ dispatchMetrics: persisted });
-        })
-        .catch(() => undefined);
-    } else {
-      persistWorkerMetrics();
+    turnReportWorkers.delete(sessionId);
+    const pendingTimer = persistTimers.get(sessionId);
+    if (pendingTimer !== undefined) {
+      clearTimeout(pendingTimer);
+      persistTimers.delete(sessionId);
     }
+    void persistSessionMetricsNow(sessionId).catch(() => undefined);
   });
 
   ctx.on('workspace/session-archived', (payload) => {

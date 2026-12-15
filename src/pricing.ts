@@ -61,6 +61,13 @@ export const KURO_CHAT_PRICING_SNAPSHOT: Readonly<Record<string, ModelPriceEntry
   'claude-opus-5.5': { input: 28, output: 140, cacheRead: 1.4, cacheWrite: 35 },
   'claude-sonnet-5': { input: 21, output: 105, cacheRead: 2.1, cacheWrite: 26.25 },
   'claude-sonnet-5.5': { input: 14, output: 70, cacheRead: 1.4, cacheWrite: 17.5 },
+  // 直连 DeepSeek 官方 API 人民币单价（每百万 Token，单位 ¥）
+  'deepseek-chat': { input: 2, output: 3, cacheRead: 0.2 },
+  'deepseek-reasoner': { input: 2, output: 3, cacheRead: 0.2 },
+  'deepseek-v3': { input: 2, output: 8, cacheRead: 0.5 },
+  'deepseek-v3.1': { input: 4, output: 12, cacheRead: 0.5 },
+  'deepseek-v3.2': { input: 2, output: 3, cacheRead: 0.2 },
+  'deepseek-r1': { input: 4, output: 16, cacheRead: 1 },
   'deepseek-v4.1-flash': { input: 2, output: 8, cacheRead: 0.04 },
   'deepseek-v4-flash-vision-exp': { input: 2, output: 8, cacheRead: 0.04 },
   'doubao-seed-2.1-pro': { input: 6, output: 30, cacheRead: 1.2 },

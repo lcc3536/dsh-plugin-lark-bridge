@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { LarkCli } from '../../src/cli.ts';
 import { BridgeError } from '../../src/errors.ts';
+import { extractReportWorkerIds } from '../../src/index.ts';
 import { CARD_BYTE_LIMIT } from '../../src/notify-card.ts';
 import type { ResolvedTask } from '../../src/notify-tasks.ts';
 import { buildNotifyTool, type NotifyDeps, sendNotification } from '../../src/tools.ts';
@@ -543,5 +544,60 @@ describe('buildNotifyTool', () => {
       { type: 'text', text: '已发送给用户（消息 om_ok）' },
     ]);
     expect(tool.output?.presentationMeta?.({}, { ok: false } as never)).toEqual({});
+  });
+
+  it('from_worker 三态正确透传给 resolveMetrics，且 extractReportWorkerIds 兼容 taskid/task_id/worker_id', async () => {
+    const observed: Array<boolean | undefined> = [];
+    const resolveMetrics = vi.fn(async (params: { readonly fromWorker?: boolean }) => {
+      observed.push(params.fromWorker);
+      return {
+        primaryLine: 'deepseek-chat · 1k/100 · ¥0.01 · 1.2s',
+        anomalies: [],
+      };
+    });
+
+    const caseTrue = send(
+      { text: 'worker report', worker_id: 'w-1', from_worker: true },
+      'ou_1',
+      [{ message_id: 'om_1' }],
+      { resolveTask: async () => ({ id: 'w-1', title: 'T', sessionId: 's-1' }), resolveMetrics },
+    );
+    await expect(caseTrue.result).resolves.toMatchObject({ ok: true });
+
+    const caseFalse = send(
+      { text: 'dispatch reply', worker_id: 'w-1', from_worker: false },
+      'ou_1',
+      [{ message_id: 'om_2' }],
+      { resolveTask: async () => ({ id: 'w-1', title: 'T', sessionId: 's-1' }), resolveMetrics },
+    );
+    await expect(caseFalse.result).resolves.toMatchObject({ ok: true });
+
+    const caseOmitted = send(
+      { text: 'auto detect', worker_id: 'w-1' },
+      'ou_1',
+      [{ message_id: 'om_3' }],
+      { resolveTask: async () => ({ id: 'w-1', title: 'T', sessionId: 's-1' }), resolveMetrics },
+    );
+    await expect(caseOmitted.result).resolves.toMatchObject({ ok: true });
+
+    expect(observed).toEqual([true, false, undefined]);
+
+    // 回归锁定 P0-1：blocks.ts 真实输出的 taskid="..." 以及历史别名 task_id / worker_id 均能提取
+    expect(
+      extractReportWorkerIds({
+        content:
+          '<task_session_message sessionid="s-1" reportid="r-1" taskid="worker-real-1" kind="progress" origin="send_report">\n</task_session_message>',
+      }),
+    ).toEqual(['worker-real-1']);
+    expect(
+      extractReportWorkerIds({
+        content: [
+          {
+            type: 'text',
+            text: '<task_session_message task_id="worker-alias-2"></task_session_message><task_session_message worker_id="worker-alias-3"></task_session_message>',
+          },
+        ],
+      }),
+    ).toEqual(['worker-alias-2', 'worker-alias-3']);
   });
 });

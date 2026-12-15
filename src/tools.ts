@@ -62,11 +62,12 @@ export interface NotifyDeps {
     sessionId: string,
     reason: string,
   ) => void | Promise<void>;
-  /** 可选：确定性采集本次通知底部要展示的运行指标脚注与执行详情。 */
+  /** 可选：确定性采集本次通知底部要展示的运行指标脚注与执行详情（支持异步等待历史日志回填）。 */
   readonly resolveMetrics?: (context: {
     readonly dispatchSessionId?: string;
     readonly worker?: ResolvedTask;
-  }) => NotifyMetricsBlock | undefined;
+    readonly fromWorker?: boolean;
+  }) => NotifyMetricsBlock | undefined | Promise<NotifyMetricsBlock | undefined>;
 }
 
 /** 工具依赖：发送依赖加桥接会话判定。 */
@@ -121,8 +122,12 @@ export const NOTIFY_ARGS_SCHEMA = z.object({
     .optional(),
   worker_id: z
     .string()
+    .describe('关联的 Worker id（含已归档）；仅决定消息投递到该 Worker 的 Thread，不改变遥测归属')
+    .optional(),
+  from_worker: z
+    .boolean()
     .describe(
-      '关联的 Worker id（含已归档）；插件自动在该 Worker 的 Thread 内发送并附加运行指标脚注，text 中勿重复',
+      '可选：仅当本次通知是在转发 Worker 上报的结果时传 true；Dispatch 自己在 Topic 内直接回复时留空或传 false',
     )
     .optional(),
 });
@@ -312,6 +317,10 @@ export async function sendNotification(
   if (rawReplyInThread !== undefined && typeof rawReplyInThread !== 'boolean') {
     return failure('invalid-reply-in-thread', 'reply_in_thread 必须是布尔值');
   }
+  const rawFromWorker = record['from_worker'];
+  if (rawFromWorker !== undefined && typeof rawFromWorker !== 'boolean') {
+    return failure('invalid-from-worker', 'from_worker 必须是布尔值');
+  }
   const rawStatus = record['status'];
   if (rawStatus !== undefined && !isNotifyStatus(rawStatus)) {
     return failure('invalid-status', `status 只能是 ${NOTIFY_STATUSES.join(' / ')}`);
@@ -341,9 +350,10 @@ export async function sendNotification(
     if (error instanceof AttachmentError) return failure(error.code, error.message);
     return failure('attachment-unavailable', describeError(error));
   }
-  const metrics = deps.resolveMetrics?.({
+  const metrics = await deps.resolveMetrics?.({
     ...(dispatchSessionId === undefined ? {} : { dispatchSessionId }),
     ...(task === undefined ? {} : { worker: task }),
+    ...(rawFromWorker === undefined ? {} : { fromWorker: rawFromWorker }),
   });
   const outgoing: Outgoing[] = [
     ...outgoingCardsOf(text, sections, title, task?.title, task?.archived, status, metrics),

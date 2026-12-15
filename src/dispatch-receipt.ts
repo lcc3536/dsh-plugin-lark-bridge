@@ -109,34 +109,17 @@ export function receiptSummaryOf(receipt: DispatchReceipt): string {
   return `${base}（第 ${receipt.turn} 轮）`;
 }
 
-/** 生成派单回执卡片底部的极简灰字元数据行。 */
-export function receiptMetaLineOf(receipt: DispatchReceipt): string {
-  const parts: string[] = [receipt.workerId, `第 ${receipt.turn} 轮`];
-  if (receipt.workspaceId !== undefined) parts.push(receipt.workspaceId);
-  if (receipt.model !== undefined) {
-    parts.push(
-      receipt.reasoningEffort !== undefined
-        ? `${receipt.model}(${receipt.reasoningEffort})`
-        : receipt.model,
-    );
-  }
-  if (receipt.agentPreset !== undefined) parts.push(`preset:${receipt.agentPreset}`);
-  if (receipt.restored === true) parts.push('已恢复归档');
-  return parts.join(' · ');
-}
-
-/** 构造派单回执 Card 2.0 数组（中性灰底标题条默认收起，点击展开完整 prompt 与元数据）。 */
-export function buildDispatchReceiptCards(receipt: DispatchReceipt): Record<string, unknown>[] {
-  const metrics: NotifyMetricsBlock = {
-    primaryLine: receiptMetaLineOf(receipt),
-    anomalies: [],
-  };
+/** 构造派单回执 Card 2.0 数组（中性灰底标题条默认收起，底部复用与所有通知完全一致的统一遥测块）。 */
+export function buildDispatchReceiptCards(
+  receipt: DispatchReceipt,
+  metrics?: NotifyMetricsBlock,
+): Record<string, unknown>[] {
   return buildCards({
     title: receiptSummaryOf(receipt),
     text: receipt.prompt,
     defaultExpanded: false,
     ...(receipt.title === undefined ? {} : { workerTitle: receipt.title }),
-    metrics,
+    ...(metrics === undefined ? {} : { metrics }),
   });
 }
 
@@ -144,6 +127,7 @@ export function buildDispatchReceiptCards(receipt: DispatchReceipt): Record<stri
 export async function sendDispatchReceipt(
   deps: DispatchReceiptDeps,
   receipt: DispatchReceipt,
+  metrics?: NotifyMetricsBlock,
 ): Promise<boolean> {
   const owner = deps.getOwner();
   if (owner === undefined || owner === '') return false;
@@ -169,7 +153,7 @@ export async function sendDispatchReceipt(
 
   const replyTo = enriched.replyTo ?? resolved?.rootMessageId;
   const inThread = replyTo !== undefined;
-  const cards = buildDispatchReceiptCards(enriched);
+  const cards = buildDispatchReceiptCards(enriched, metrics);
   const summary = receiptSummaryOf(enriched);
   const baseKey = `lark-receipt-${randomUUID()}`;
 

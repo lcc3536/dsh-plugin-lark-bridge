@@ -317,4 +317,97 @@ describe('TurnMetricsCollector', () => {
     expect(collector.lastModel('sess-m1')).toBe('gpt-6.2-astra');
     expect(collector.lastReasoningEffort('sess-m1')).toBe('max');
   });
+
+  it('applyBackfill 与 live 增量合并防双算，并准确处理 +未定价 与 0ms 隐藏', () => {
+    const pricing = new PricingCatalog();
+    const collector = new TurnMetricsCollector({ pricing });
+
+    // 先产生一轮 live 计费（¥2），再叠加权威 backfill（历史 ¥5 + 未定价标记）
+    collector.recordEvent('sess-merge', { type: 'turn/start', time: 5_000 });
+    collector.recordEvent('sess-merge', {
+      type: 'assistant/message',
+      time: 5_500,
+      data: {
+        message: { source: { model: 'deepseek-chat' } },
+        usage: { inputTokens: 1_000_000, outputTokens: 0 },
+      },
+    });
+    collector.recordEvent('sess-merge', { type: 'turn/end', time: 6_000 });
+
+    // 先 hydrate 一个过时的台账基线（¥1），验证 applyBackfill 用权威历史值 + liveCost 覆盖而非叠加
+    collector.hydrateSession('sess-merge', { turns: 2, cumulativeCostCny: 1 });
+    collector.applyBackfill('sess-merge', {
+      turns: 3,
+      cumulativeCostCny: 5,
+      hasCumulativeCost: true,
+      hasUnpricedCumulative: true,
+      compactionCount: 1,
+      lastModel: 'deepseek-chat',
+    });
+
+    // 幂等：二次 applyBackfill 不会重复叠加
+    collector.applyBackfill('sess-merge', {
+      turns: 99,
+      cumulativeCostCny: 999,
+      hasCumulativeCost: true,
+      hasUnpricedCumulative: false,
+      compactionCount: 9,
+    });
+
+    const snap = collector.snapshot('sess-merge');
+    expect(snap).toBeDefined();
+    if (snap === undefined) throw new Error('expected snapshot');
+    expect(snap.turn).toBe(4);
+    expect(snap.cumulativeCostCny).toBeCloseTo(7, 6);
+    expect(snap.hasUnpricedCumulative).toBe(true);
+
+    const block = formatMetricsBlock(snap, { label: 'dispatch' });
+    expect(block.workerLine).toContain('累计 ¥7.00+未定价');
+
+    // steps === 0 && durationMs === 0 时不输出 0ms 占位
+    const emptyBlock = formatMetricsBlock(
+      {
+        ...snap,
+        steps: 0,
+        durationMs: 0,
+        llmDurationMs: 0,
+        toolDurationMs: 0,
+        toolCalls: 0,
+        toolErrors: 0,
+        topTools: [],
+        costCny: undefined,
+        hasUnpricedStep: true,
+      },
+      { label: 'worker-1' },
+    );
+    expect(emptyBlock.primaryLine).toContain('未定价');
+    expect(emptyBlock.primaryLine).not.toContain('0ms');
+  });
+
+  it('subagent/catalog 实时滚存多层子代理费用并防范环路死循环', () => {
+    const pricing = new PricingCatalog();
+    const collector = new TurnMetricsCollector({ pricing });
+    collector.recordEvent('root', { type: 'turn/start', time: 1_000 });
+    collector.recordEvent('root', {
+      type: 'subagent/catalog',
+      time: 1_100,
+      data: { childId: 'child' },
+    });
+    collector.recordEvent('child', {
+      type: 'subagent/catalog',
+      time: 1_150,
+      data: { childId: 'root' }, // 故意制造环
+    });
+    collector.recordEvent('child', {
+      type: 'assistant/message',
+      time: 1_200,
+      data: {
+        message: { source: { model: 'deepseek-chat' } },
+        usage: { inputTokens: 1_000_000, outputTokens: 0 },
+      },
+    });
+    collector.recordEvent('root', { type: 'turn/end', time: 1_500 });
+
+    expect(collector.persistedMetrics('root')?.cumulativeCostCny).toBeCloseTo(2, 6);
+  });
 });
