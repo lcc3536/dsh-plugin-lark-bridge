@@ -12,6 +12,7 @@
 - [dispatch-signals.md](./docs/dispatch-signals.md)：调度信号的紧急、重要、日志三类与投递方式。
 - [known-risks.md](./docs/known-risks.md)：已知风险与宿主限制。
 - [development.md](./docs/development.md)：本地开发、命令、测试、Spec Kit 命令与文件地图。
+- [testing-standard.md](./docs/testing-standard.md)：5 层测试保障全景、Hermetic E2E 真/假边界、6 条硬标准与 E2E-C5 量化口径。
 - [i18n.md](./docs/i18n.md)：插件元数据与前端字典的国际化规范。
 - [change-categories.md](./docs/change-categories.md)：spec 的变更类别。
 
@@ -56,3 +57,13 @@
   - 堆叠否定，例如「A，不 B，不 C」。仅写A。
   - 「不是 A，而是 B」。直接写 B。
 - 只描述当前状态，不写新旧对比或变更过程。
+
+# 测试硬性红线
+
+完整规范见 [testing-standard.md](./docs/testing-standard.md)。所有 AI 与开发者必须遵守以下红线：
+
+1. **目录分层**：单测与白盒分支补洞放 `tests/unit/`，子系统集成测试放 `tests/integration/`，三行全真装配的封闭式端到端测试放 `tests/hermetic-e2e/`，脱敏真实飞书样本放 `tests/fixtures/golden/`，共享辅助放 `tests/helpers/`。
+2. **严禁内部跨行 Mock**：`tests/hermetic-e2e/` 必须同时挂载真实 `src/index.ts`、`src/lark-super-agent/index.ts` 与 `src/sa-dispatch/index.ts`，禁止 Mock 内部业务模块或伪造 `larkSuperAgent` / `larkBridgeSessions` 服务（由 `pnpm run test:guard` 在 CI 强制检查）。
+3. **黄金样本优先**：修复飞书事件或宿主事件字段缺陷时，必须将脱敏真实样本沉淀到 `tests/fixtures/golden/` 并在端到端用例中回放。
+4. **强隔离与零抖动**：测试必须使用独立临时目录与随机端口，禁止引用仓外本机配置路径，异步断言统一使用事件驱动或条件轮询。
+5. **三重终态断言**：端到端用例必须同时校验外部可见输出（卡片/表情/HTTP）、磁盘持久化状态（台账/索引/Git）与 `errors` 日志零未预期异常。

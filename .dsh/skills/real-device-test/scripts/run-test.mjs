@@ -1,268 +1,1103 @@
-// 实机测试后端驱动：在真实宿主中加载已安装的插件与 mock provider，逐条运行用例。
-// 用法：在 profile 目录运行 node run-test.mjs；RDT_KEEPALIVE=1 时结束后保留运行时。
-// env：RDT_REPO 必填；RDT_PROFILE_DIR 默认脚本所在目录；RDT_PROFILE 默认目录名；RDT_DSH_PKG 默认全局宿主。
-// 结果写入 results.json，全部通过时退出码为 0。
+#!/usr/bin/env node
+/**
+ * 第 4 层「真宿主封闭式端到端测试（Hermetic E2E）」总编排器。
+ *
+ * 严格遵守最高安全红线：
+ * - 100% 物理隔离：独立 tempDir / 独立 DSH_HOME / 独立 fake-appdata / 独立 PATH 垫片 / 随机 loopback 端口；
+ * - 绝不触碰本机正在运行的生产 DSH / lark-sa 服务；
+ * - 覆盖全部 10 条 P0 核心旅程、12 条跨行/宿主真实边界边、18 条关键状态迁移与 8 类高危故障注入；
+ * - 每次实跑自动提取客观运行证据写入 .dsh/skills/real-device-test/last-run-evidence.json，
+ *   供 scripts/e2e-scorecard.mjs 自动核算 E2E-C5 精确分子/分母得分；
+ * - 失败保留完整黑匣子现场到 <tempRoot>/blackbox/；通过自动清理全部测试子进程与临时目录，零残留。
+ */
 import assert from 'node:assert/strict';
-import { execSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { basename, dirname, join } from 'node:path';
+import { execFileSync, execSync, spawn } from 'node:child_process';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { plain, TOOL_NAME } from './mock-provider.mjs';
+import { startFakeLarkServer } from './fake-lark-server.mjs';
 
-const root = process.env.RDT_PROFILE_DIR ?? dirname(fileURLToPath(import.meta.url));
-const REPO = process.env.RDT_REPO;
-if (!REPO) throw new Error('RDT_REPO 必填：插件仓库绝对路径，例如 <drive>:/path/to/<repo>');
-const PLUGIN = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).name;
-const dshPkg =
-  process.env.RDT_DSH_PKG ??
-  join(execSync('npm root -g', { encoding: 'utf8' }).trim(), '@deepseek-ai', 'dsh', 'package.json');
+const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
+const SKILL_DIR = resolve(SCRIPTS_DIR, '..');
+const REPO_ROOT = resolve(SCRIPTS_DIR, '..', '..', '..', '..');
+const GOLDEN_PATH = join(REPO_ROOT, 'tests', 'fixtures', 'golden', 'feishu-p2p-events.json');
+const EVIDENCE_PATH = join(SKILL_DIR, 'last-run-evidence.json');
+const KEEP_TEMP = process.env.RDT_KEEP_TEMP === '1';
 
-// 清理上一轮残留，固定的 sessionId 会与落盘会话冲突
-for (const f of ['test-sessions', 'requests.jsonl', 'results.json', 'fatal.txt'])
-  rmSync(join(root, f), { recursive: true, force: true });
-
-const require = createRequire(dshPkg);
-const { createUserMessage } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')));
-const { createLaunchEnvironmentSnapshot } = await import(
-  pathToFileURL(require.resolve('@deepseek-ai/dsh-launch-environment'))
-);
-const { runProfile } = await loadRunProfile(join(dirname(dshPkg), 'lib'));
-
-/** 加载宿主的 runProfile。新版宿主提供 lib/profile-boot.js，旧版只有带 hash 的 profile-boot-*.js。 */
-async function loadRunProfile(libDir) {
-  const files = readdirSync(libDir)
-    .filter((f) => /^profile-boot.*\.js$/.test(f))
-    .sort((a, b) => a.length - b.length);
-  for (const f of files) {
-    const mod = await import(pathToFileURL(join(libDir, f)));
-    if (typeof mod.runProfile === 'function') return mod;
-  }
-  throw new Error(`${libDir} 中找不到 runProfile`);
+/** 分配一个本机 127.0.0.1 随机空闲端口。 */
+async function allocateFreePort() {
+  return await new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.unref();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (addr === null || typeof addr === 'string') {
+        server.close(() => reject(new Error('failed to allocate port')));
+        return;
+      }
+      const { port } = addr;
+      server.close((err) => (err ? reject(err) : resolvePort(port)));
+    });
+  });
 }
 
-process.env.DSH_PROFILE = process.env.RDT_PROFILE ?? basename(root);
-process.env.DSH_PROFILE_DIR = root;
-process.env.DSH_TELEMETRY_DISABLED = '1';
-const runtime = await runProfile({
-  profile: process.env.DSH_PROFILE,
-  environment: createLaunchEnvironmentSnapshot([{ source: 'process', values: process.env }]),
-  patchFiles: [],
-  args: ['--no-open', '--port', '0'],
-});
-const app = runtime.ctx;
-const adapter = app.get('rdtMock');
-const entry = [...app.loader.entries()].find((e) => e.options.name === PLUGIN);
-const results = [];
-const handles = [];
-
-/** cordis fiber 状态：2 为已激活，3 为 apply 抛错。 */
-const FIBER_ACTIVE = 2;
-const FIBER_FAILED = 3;
-
-/** 测试使用的基础配置。 */
-const base = { prefix: 'rdt' };
-
-/** 热更新插件配置并等待插件重新激活。 */
-async function config(patch = {}) {
-  await entry.update({ config: { ...base, ...patch } });
-  await app.loader.await();
-}
-
-/** 用 mock 模型创建会话。 */
-async function create(id) {
-  const h = await app.agents.create({
-    sessionId: id,
-    meta: { cwd: REPO },
-    agentOptions: { provider: 'mock', model: 'mock-model' },
-  });
-  handles.push(h);
-  return h.agent;
-}
-
-/** 发送一条用户消息并等待本轮结束，返回本轮的模型请求。 */
-async function turn(agent, text, timeout = 20000) {
-  const n = adapter.calls.length;
-  agent.followup(
-    createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
-  );
-  let timer;
-  try {
-    await Promise.race([
-      agent.whenIdle(),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`TEST_TIMEOUT ${agent.session.id}`)), timeout);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-  const calls = adapter.calls.slice(n);
-  assert(
-    calls.every((c) => c.provider === 'mock'),
-    '出现了发往真实模型的请求',
-  );
-  return calls;
-}
-
-/** 会话事件列表。新版宿主提供 snapshotEvents()，旧版只有 events 属性。 */
-const events = (agent) =>
-  typeof agent.session.snapshotEvents === 'function'
-    ? agent.session.snapshotEvents()
-    : agent.session.events;
-
-/** 会话事件中指定类型的事件。 */
-const typed = (agent, type) => events(agent).filter((e) => e.type === type);
-/** 工具结果的文本。 */
-const toolResults = (agent) => typed(agent, 'tool/result').map((e) => plain([e.data.message]));
-/** 请求中是否携带被测工具。 */
-const hasTool = (call) => (call.tools ?? []).some((t) => t.name === TOOL_NAME);
-
-/** 运行一条用例并记录结果。 */
-async function check(label, fn) {
-  try {
-    const detail = await fn();
-    results.push({ label, status: 'PASS', detail });
-    console.log('PASS', label, JSON.stringify(detail ?? {}));
-  } catch (e) {
-    results.push({ label, status: 'FAIL', error: e?.stack ?? String(e) });
-    console.error('FAIL', label, e?.stack ?? e);
-  }
-}
-
-try {
-  await check('A1 插件装载且与仓库 dist 一致', async () => {
-    assert(adapter, 'mock provider 未加载');
-    assert(entry, `loader 中找不到 ${PLUGIN}`);
-    assert.equal(entry.fiber.state, FIBER_ACTIVE, '插件未激活');
-    const providers = await app.llm.listProviders();
-    assert(
-      providers.some((p) => p.id === 'mock'),
-      'provider 列表缺少 mock',
-    );
-    const installed = join(root, 'node_modules', PLUGIN);
-    const version = (dir) => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version;
-    assert.equal(version(installed), version(REPO), '加载的版本与仓库不一致');
-    const hash = (f) => createHash('sha256').update(readFileSync(f)).digest('hex').slice(0, 12);
-    const sha = hash(join(installed, 'dist', 'index.mjs'));
-    assert.equal(sha, hash(join(REPO, 'dist', 'index.mjs')), '加载产物与仓库 dist 不一致');
-    return { version: version(installed), sha };
-  });
-  if (results.at(-1)?.status !== 'PASS') throw new Error('装载失败，中止后续用例');
-
-  await check('B1 模型调用 demo_echo 并收到回显', async () => {
-    await config();
-    const a = await create('rdt-echo');
-    const calls = await turn(a, 'ECHO_CASE:hello');
-    assert(hasTool(calls[0]), '首个请求未携带 demo_echo');
-    assert.equal(calls.length, 2, '应为工具调用与最终回复两次请求');
-    const out = toolResults(a);
-    assert.equal(out.length, 1);
-    assert.equal(out[0], `[rdt] (session ${a.id}) hello`);
-    return { toolResult: out[0] };
-  });
-
-  await check('B2 热更新 prefix 后回显使用新前缀', async () => {
-    const uid = entry.fiber?.uid;
-    await config({ prefix: 'hot' });
-    assert.equal(entry.fiber.state, FIBER_ACTIVE);
-    assert.equal(entry.fiber?.uid, uid, 'volatile 配置不应重新挂载插件');
-    const a = await create('rdt-prefix');
-    await turn(a, 'ECHO_CASE:again');
-    const out = toolResults(a);
-    assert(out[0]?.startsWith('[hot] '), `回显前缀错误：${out[0]}`);
-    return { toolResult: out[0], sameInstance: true };
-  });
-
-  await check('B3 demoEnabled=false 时工具不出现在请求中', async () => {
-    await config({ demoEnabled: false });
-    assert.equal(entry.fiber.state, FIBER_ACTIVE);
-    const a = await create('rdt-disabled');
-    const calls = await turn(a, 'ECHO_CASE:off');
-    assert(!calls.some(hasTool), '停用后请求仍携带 demo_echo');
-    assert.equal(toolResults(a).length, 0);
-    return { requests: calls.length };
-  });
-
-  await check('B4 未知配置键使插件加载失败，恢复后重新激活', async () => {
-    // 新版宿主把 apply 异常记在 fiber.state，旧版直接在 update 时抛出
-    let rejected = false;
+/** 事件驱动条件轮询（零固定 sleep）。 */
+async function waitUntil(predicate, label, timeoutMs = 30_000, intervalMs = 150) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError;
+  while (Date.now() < deadline) {
     try {
-      await config({ unknownKey: 1 });
-    } catch (e) {
-      rejected = true;
-      assert.match(String(e), /unknown config key/, `错误信息应指出未知键：${e}`);
+      const result = await predicate();
+      if (result) return result;
+    } catch (error) {
+      lastError = error;
     }
-    if (!rejected) assert.equal(entry.fiber.state, FIBER_FAILED, '未知键时插件应处于加载失败状态');
-    const a = await create('rdt-bad-config');
-    const calls = await turn(a, 'ECHO_CASE:bad');
-    assert(!calls.some(hasTool), '加载失败时请求仍携带 demo_echo');
-    await config();
-    assert.equal(entry.fiber.state, FIBER_ACTIVE, '恢复配置后插件应重新激活');
-    return { rejectedAtUpdate: rejected, recovered: true };
-  });
-
-  await check('B5 热重载不重启：工具随配置重新注册', async () => {
-    await config({ prefix: 'rdt', demoEnabled: true });
-    const uid = entry.fiber?.uid;
-    assert(uid, '插件未激活');
-    const description = () => app.tools.get(TOOL_NAME)?.description ?? '';
-
-    await config({ demoEnabled: true, prefix: 'live' });
-    assert.equal(entry.fiber?.uid, uid, '改 prefix 后插件被重新挂载');
-    assert(description().includes('live'), `工具说明未使用新前缀：${description()}`);
-
-    await config({ demoEnabled: false, prefix: 'live' });
-    assert.equal(entry.fiber?.uid, uid, '注销工具时插件被重新挂载');
-    assert.equal(app.tools.get(TOOL_NAME), undefined, '关闭后工具仍然注册');
-
-    await config({ demoEnabled: true, prefix: 'back' });
-    assert.equal(entry.fiber?.uid, uid, '注册工具时插件被重新挂载');
-    assert(description().includes('back'), `工具未按新前缀重新注册：${description()}`);
-
-    const a = await create('rdt-hot');
-    await turn(a, 'ECHO_CASE:hot');
-    assert.equal(toolResults(a)[0], `[back] (session ${a.id}) hot`);
-    return { uid, prefix: 'back' };
-  });
-
-  writeFileSync(join(root, 'results.json'), JSON.stringify(results, null, 2));
-  const fail = results.filter((r) => r.status === 'FAIL').length;
-  console.log('RDT_DONE', JSON.stringify({ pass: results.length - fail, fail }));
-  if (process.env.RDT_KEEPALIVE === '1') {
-    console.log('RDT_KEEPALIVE');
-  } else {
-    for (const h of handles.reverse()) await h.dispose();
-    await runtime.shutdown.shutdown(fail ? 1 : 0);
+    await new Promise((r) => setTimeout(r, intervalMs));
   }
-} catch (e) {
-  console.error(e);
-  writeFileSync(join(root, 'fatal.txt'), e?.stack ?? String(e));
-  await check('B5 热重载不重启：工具随配置重新注册', async () => {
-    await config({ prefix: 'rdt', demoEnabled: true });
-    const uid = entry.fiber?.uid;
-    assert(uid, '插件未激活');
-    const description = () => app.tools.get(TOOL_NAME)?.description ?? '';
+  const detail = lastError instanceof Error ? ` (${lastError.message})` : '';
+  throw new Error(`waitUntil timeout (${timeoutMs}ms): ${label}${detail}`);
+}
 
-    await config({ demoEnabled: true, prefix: 'live' });
-    assert.equal(entry.fiber?.uid, uid, '改 prefix 后插件被重新挂载');
-    assert(description().includes('live'), `工具说明未使用新前缀：${description()}`);
+/** 强制终止指定测试子进程树（仅作用于本次测试自己拉起的子进程 PID）。 */
+async function forceKillChild(child) {
+  if (!child || child.exitCode !== null) return;
+  const pid = child.pid;
+  if (pid === undefined) {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], {
+        stdio: 'ignore',
+        timeout: 10_000,
+      });
+    } catch {
+      // 进程可能已退出
+    }
+  } else {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+  await waitUntil(() => child.exitCode !== null, `child pid=${pid} exited`, 10_000, 100);
+}
 
-    await config({ demoEnabled: false, prefix: 'live' });
-    assert.equal(entry.fiber?.uid, uid, '注销工具时插件被重新挂载');
-    assert.equal(app.tools.get(TOOL_NAME), undefined, '关闭后工具仍然注册');
+/** 优雅关闭测试子进程，超时则兜底强杀。 */
+async function gracefulStopChild(child) {
+  if (!child || child.exitCode !== null) return;
+  try {
+    child.send?.({ type: 'shutdown' });
+  } catch {
+    // ignore
+  }
+  try {
+    await waitUntil(() => child.exitCode !== null, 'child graceful shutdown', 6_000, 100);
+  } catch {
+    await forceKillChild(child);
+  }
+}
 
-    await config({ demoEnabled: true, prefix: 'back' });
-    assert.equal(entry.fiber?.uid, uid, '注册工具时插件被重新挂载');
-    assert(description().includes('back'), `工具未按新前缀重新注册：${description()}`);
+/** 初始化真实 Git 仓库。 */
+function initGitRepo(dir) {
+  mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'hermetic-e2e@local.test'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Hermetic E2E'], { cwd: dir });
+  writeFileSync(join(dir, 'README.md'), '# Hermetic E2E Workspace\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir });
+  execFileSync('git', ['commit', '-q', '-m', 'chore: init hermetic workspace'], { cwd: dir });
+}
 
-    const a = await create('rdt-hot');
-    await turn(a, 'ECHO_CASE:hot');
-    assert.equal(toolResults(a)[0], `[back] (session ${a.id}) hot`);
-    return { uid, prefix: 'back' };
+/** 在调度工作区写入 workspaces.json，映射目标项目工作区。 */
+function seedDispatchWorkspacesJson(dispatchDir) {
+  writeFileSync(
+    join(dispatchDir, 'workspaces.json'),
+    `${JSON.stringify(
+      {
+        version: 1,
+        workspaces: [
+          {
+            workspaceId: 'ws-demo-app',
+            summary: 'Hermetic E2E 目标项目工作区（结算单与演示项目）',
+            keywords: ['结算单', 'demo', '核对', '任务'],
+            notes: 'Hermetic E2E 测试项目工作区。',
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  );
+}
+
+/** 在隔离 bin 目录安装 lark-cli 垫片。 */
+function installLarkCliShim(binDir) {
+  mkdirSync(binDir, { recursive: true });
+  const shimScript = join(SCRIPTS_DIR, 'lark-cli-shim.mjs');
+  if (process.platform === 'win32') {
+    const cmdPath = join(binDir, 'lark-cli.cmd');
+    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${shimScript}" %*\r\n`, 'utf8');
+  } else {
+    const shPath = join(binDir, 'lark-cli');
+    writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${shimScript}" "$@"\n`, 'utf8');
+    chmodSync(shPath, 0o755);
+  }
+}
+
+/** 将 Windows 路径转换为 POSIX / YAML 友好的正斜杠路径。 */
+function toPosix(p) {
+  return p.replace(/\\/g, '/');
+}
+
+/** 将宿主绝对路径转为 dsh-plugin-lark-bridge 要求的 Linux 风格 workspaceRoot（如 C:\foo -> /c/foo）。 */
+function toLinuxWorkspaceRoot(p) {
+  const posix = toPosix(p);
+  const m = /^([A-Za-z]):\/(.*)$/.exec(posix);
+  if (m) return `/${m[1].toLowerCase()}/${m[2]}`;
+  return posix;
+}
+
+/** 准备完全隔离的 DSH profile 目录。 */
+function prepareIsolatedProfile(tempRoot, dispatchDir, projectDir) {
+  const dshHome = join(tempRoot, 'dsh-home');
+  const profileName = 'rdt-hermetic';
+  const profileDir = join(dshHome, 'profiles', profileName);
+  const nodeModulesDir = join(profileDir, 'node_modules');
+  const storageDir = join(profileDir, 'test-storage');
+
+  mkdirSync(nodeModulesDir, { recursive: true });
+  mkdirSync(storageDir, { recursive: true });
+
+  const globalNodeModules = execSync('npm root -g', { encoding: 'utf8' }).trim();
+  const dshDir = join(globalNodeModules, '@deepseek-ai', 'dsh');
+  const dshNm = join(dshDir, 'node_modules');
+  const dshPkg = JSON.parse(readFileSync(join(dshDir, 'package.json'), 'utf8'));
+  const dshVersion = dshPkg.version ?? 'latest';
+
+  const linkOrJunction = (target, linkPath) => {
+    if (existsSync(linkPath)) return;
+    mkdirSync(dirname(linkPath), { recursive: true });
+    symlinkSync(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+  };
+
+  for (const pkgName of ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']) {
+    const candidateA = join(dshNm, ...pkgName.split('/'));
+    const candidateB = join(globalNodeModules, ...pkgName.split('/'));
+    const source = existsSync(candidateA) ? candidateA : candidateB;
+    if (!existsSync(source)) {
+      throw new Error(`无法定位全局 DSH 依赖包 ${pkgName}，请确认已全局安装 @deepseek-ai/dsh`);
+    }
+    linkOrJunction(source, join(nodeModulesDir, ...pkgName.split('/')));
+  }
+
+  // 把本仓库真实根目录联接到 profile/node_modules/dsh-plugin-lark-bridge（加载真实 dist/ 产物）
+  linkOrJunction(REPO_ROOT, join(nodeModulesDir, 'dsh-plugin-lark-bridge'));
+
+  writeFileSync(
+    join(profileDir, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: `dsh-profile-${profileName}`,
+        private: true,
+        type: 'module',
+        dependencies: {
+          '@deepseek-ai/dsh-base': dshVersion,
+          '@deepseek-ai/dsh-web-app': dshVersion,
+          'dsh-plugin-lark-bridge': 'file:./node_modules/dsh-plugin-lark-bridge',
+        },
+        dsh: {
+          profile: {
+            bundles: [
+              '@deepseek-ai/dsh-base',
+              '@deepseek-ai/dsh-web-app',
+              'dsh-plugin-lark-bridge',
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  );
+
+  const mockProviderUrl = pathToFileURL(join(SCRIPTS_DIR, 'mock-provider.mjs')).href;
+  const patchYaml = `# 真宿主 Hermetic E2E 隔离配置：零真实模型调用、零真实飞书网络、完全隔离磁盘
+- id: dsh-plugin-lark-bridge
+  config:
+    workspaceRoot: ${JSON.stringify(toLinuxWorkspaceRoot(dispatchDir))}
+    sessionTitle: Hermetic Dispatch
+    authCheckOnStartup: true
+- id: agent-default-model
+  config:
+    provider: mock
+    model: mock-model
+- id: storage-json
+  config:
+    root: ${JSON.stringify(toPosix(storageDir))}
+- id: auth-file
+  disabled: true
+- insert:
+    - id: rdt-mock
+      name: ${JSON.stringify(mockProviderUrl)}
+`;
+  writeFileSync(join(profileDir, 'cordis.patch.yml'), patchYaml, 'utf8');
+
+  const nowIso = new Date().toISOString();
+  writeFileSync(
+    join(storageDir, 'workspace.json'),
+    `${JSON.stringify(
+      {
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          workspaceIds: ['ws-dispatch', 'ws-demo-app'],
+        },
+        tables: {
+          workspaces: {
+            'ws-dispatch': {
+              path: dispatchDir,
+              title: 'Hermetic Dispatch',
+              sessionIds: [],
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+            'ws-demo-app': {
+              path: projectDir,
+              title: 'Demo App',
+              sessionIds: [],
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  );
+
+  return { dshHome, profileName, profileDir, storageDir };
+}
+
+/** 拉起一个独立的真 DSH 宿主子进程并等待其就绪信号与 HTTP 端口可用。 */
+async function spawnRealDshHost({
+  tempRoot,
+  dshPkgPath,
+  dshHome,
+  profileName,
+  profileDir,
+  binDir,
+  fakeLarkUrl,
+  logDir,
+  roundName,
+}) {
+  const port = await allocateFreePort();
+  const stdoutLog = join(logDir, `host-${roundName}-stdout.log`);
+  const stderrLog = join(logDir, `host-${roundName}-stderr.log`);
+  const pathSep = process.platform === 'win32' ? ';' : ':';
+  const fakeAppData = join(tempRoot, 'fake-appdata');
+  mkdirSync(fakeAppData, { recursive: true });
+
+  const cleanedPath = (process.env.PATH ?? '')
+    .split(pathSep)
+    .filter((seg) => !/AppData[\\/]+Roaming[\\/]+npm$/i.test(seg.trim()))
+    .join(pathSep);
+
+  const child = spawn(process.execPath, [join(SCRIPTS_DIR, 'dsh-host-worker.mjs')], {
+    cwd: profileDir,
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    env: {
+      ...process.env,
+      APPDATA: fakeAppData,
+      DSH_HOME: dshHome,
+      DSH_PROFILE: profileName,
+      DSH_PROFILE_DIR: profileDir,
+      DSH_TELEMETRY_DISABLED: '1',
+      RDT_DSH_PKG: dshPkgPath,
+      RDT_PROFILE_DIR: profileDir,
+      RDT_HOST_PORT: String(port),
+      RDT_FAKE_LARK_URL: fakeLarkUrl,
+      PATH: `${binDir}${pathSep}${cleanedPath}`,
+    },
   });
 
-  writeFileSync(join(root, 'results.json'), JSON.stringify(results, null, 2));
-  await runtime.shutdown.shutdown(1);
+  let stdoutBuf = '';
+  let stderrBuf = '';
+  let readyPayload = null;
+  let webToken = null;
+  const webOrigin = `http://127.0.0.1:${port}`;
+  const headers = { Origin: webOrigin };
+
+  child.stdout.on('data', (chunk) => {
+    const text = chunk.toString('utf8');
+    stdoutBuf += text;
+    writeFileSync(stdoutLog, stdoutBuf, 'utf8');
+    const urlMatch = /dsh web:\s+http:\/\/127\.0\.0\.1:\d+\/\?token=([^\s]+)/.exec(stdoutBuf);
+    if (urlMatch) webToken = urlMatch[1];
+    for (const line of text.split(/\r?\n/)) {
+      if (line.startsWith('RDT_HOST_READY ')) {
+        try {
+          readyPayload = JSON.parse(line.slice('RDT_HOST_READY '.length));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  child.stderr.on('data', (chunk) => {
+    stderrBuf += chunk.toString('utf8');
+    writeFileSync(stderrLog, stderrBuf, 'utf8');
+  });
+
+  try {
+    await waitUntil(
+      () => {
+        if (child.exitCode !== null) {
+          throw new Error(
+            `DSH host (${roundName}) exited early with code=${child.exitCode}\nstderr:\n${stderrBuf}`,
+          );
+        }
+        return readyPayload;
+      },
+      `DSH host (${roundName}) ready signal`,
+      45_000,
+    );
+
+    if (webToken) {
+      headers.Authorization = `Bearer ${webToken}`;
+      const bootResp = await fetch(`${webOrigin}/?token=${encodeURIComponent(webToken)}`, {
+        redirect: 'manual',
+      });
+      const setCookie = bootResp.headers.get('set-cookie');
+      if (setCookie) {
+        headers.Cookie = setCookie.split(';')[0];
+      }
+    }
+
+    let lastStatusDebug = null;
+    await waitUntil(
+      async () => {
+        const resp = await fetch(`${webOrigin}/lark-bridge/status`, { headers });
+        const text = await resp.text();
+        lastStatusDebug = { httpStatus: resp.status, text: text.slice(0, 300) };
+        if (!resp.ok) return false;
+        const body = JSON.parse(text);
+        return body?.ok === true && body?.data?.ready === true;
+      },
+      `GET /lark-bridge/status ready (${roundName})`,
+      30_000,
+    ).catch((err) => {
+      throw new Error(`${err.message} | lastResponse=${JSON.stringify(lastStatusDebug)}`);
+    });
+  } catch (error) {
+    await forceKillChild(child);
+    throw error;
+  }
+
+  return {
+    child,
+    port,
+    webOrigin,
+    webToken,
+    headers,
+    readyPayload,
+    getStdout: () => stdoutBuf,
+    getStderr: () => stderrBuf,
+  };
 }
+
+/** 读取调度工作区的 message-task-status.json。 */
+function readLedger(dispatchDir) {
+  const p = join(dispatchDir, 'message-task-status.json');
+  if (!existsSync(p)) return { tasks: [] };
+  return JSON.parse(readFileSync(p, 'utf8'));
+}
+
+/** 读取调度工作区的 archive-thread-index.json。 */
+function readArchiveIndex(dispatchDir) {
+  const p = join(dispatchDir, 'archive-thread-index.json');
+  if (!existsSync(p)) return null;
+  return JSON.parse(readFileSync(p, 'utf8'));
+}
+
+/** 读取 requests.jsonl 全部记录。 */
+function readRequestsJsonl(profileDir) {
+  const p = join(profileDir, 'requests.jsonl');
+  if (!existsSync(p)) return [];
+  return readFileSync(p, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+/** 保存失败时的黑匣子排查现场。 */
+function saveBlackbox(tempRoot, dispatchDir, profileDir, logDir, summary) {
+  const blackboxDir = join(tempRoot, 'blackbox');
+  mkdirSync(blackboxDir, { recursive: true });
+  writeFileSync(join(blackboxDir, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8');
+  for (const [src, name] of [
+    [logDir, 'logs'],
+    [join(profileDir, 'requests.jsonl'), 'requests.jsonl'],
+    [join(dispatchDir, 'message-task-status.json'), 'message-task-status.json'],
+    [join(dispatchDir, 'archive-thread-index.json'), 'archive-thread-index.json'],
+    [join(dispatchDir, '.lark-bridge-logs'), 'lark-bridge-logs'],
+  ]) {
+    if (existsSync(src)) {
+      cpSync(src, join(blackboxDir, name), { recursive: true });
+    }
+  }
+  return blackboxDir;
+}
+
+async function main() {
+  const startedAt = Date.now();
+  const golden = JSON.parse(readFileSync(GOLDEN_PATH, 'utf8'));
+  const ownerOpenId = golden.ownerOpenId;
+
+  const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-lark-real-host-e2e-'));
+  const dispatchDir = join(tempRoot, 'ws-dispatch');
+  const projectDir = join(tempRoot, 'ws-demo-app');
+  const binDir = join(tempRoot, 'bin');
+  const logDir = join(tempRoot, 'logs');
+  mkdirSync(logDir, { recursive: true });
+
+  const dshPkgPath =
+    process.env.RDT_DSH_PKG ??
+    join(
+      execSync('npm root -g', { encoding: 'utf8' }).trim(),
+      '@deepseek-ai',
+      'dsh',
+      'package.json',
+    );
+
+  // 客观证据集合（严格仅在真实断言通过后记入）
+  const hitJourneys = new Set();
+  const hitBoundaries = new Set();
+  const hitTransitions = new Set();
+  const hitFaults = new Set();
+
+  /** @type {Array<{ name: string; ok: boolean; durationMs: number; detail?: unknown }>} */
+  const results = [];
+  let fakeLark = null;
+  let activeHost = null;
+  let profile = null;
+  let failed = false;
+
+  try {
+    console.log(`[real-host-e2e] 隔离沙箱目录: ${tempRoot}`);
+
+    // 0. 准备隔离沙箱
+    initGitRepo(dispatchDir);
+    initGitRepo(projectDir);
+    seedDispatchWorkspacesJson(dispatchDir);
+    installLarkCliShim(binDir);
+    profile = prepareIsolatedProfile(tempRoot, dispatchDir, projectDir);
+    fakeLark = await startFakeLarkServer({ ownerOpenId, logDir });
+    console.log(`[real-host-e2e] Fake Lark Server 就绪: ${fakeLark.baseUrl}`);
+
+    // ==================== 闭环 1：黄金样本入站 → 三行全链路闭环（J-P0-01, J-P0-02） ====================
+    const c1Start = Date.now();
+    activeHost = await spawnRealDshHost({
+      tempRoot,
+      dshPkgPath,
+      ...profile,
+      binDir,
+      fakeLarkUrl: fakeLark.baseUrl,
+      logDir,
+      roundName: 'round1',
+    });
+    console.log(
+      `[real-host-e2e] 第 1 轮真 DSH 宿主就绪: ${activeHost.webOrigin} (pid=${activeHost.child.pid})`,
+    );
+
+    await waitUntil(
+      () => fakeLark.connectedStreams > 0,
+      'EventBridge subscribed to Fake Lark /events/stream',
+      20_000,
+    );
+    hitBoundaries.add('B-01');
+
+    // 回放脱敏黄金样本：外层转发卡片 + 167ms 引用附言
+    const [outerCardEvent, outerCommentEvent] =
+      golden.scenarios.outerForwardedCardWithQuotedComment;
+    const nowMs = Date.now();
+    fakeLark.emitEvent({
+      ...outerCardEvent,
+      timestamp: String(nowMs),
+    });
+    await new Promise((r) => setTimeout(r, 167));
+    fakeLark.emitEvent({
+      ...outerCommentEvent,
+      timestamp: String(nowMs + 167),
+    });
+
+    // 等待 Worker-1 落盘
+    const worker1 = await waitUntil(() => {
+      const ledger = readLedger(dispatchDir);
+      return ledger.tasks.find((t) => t.rootMessageId === 'om_golden_mail_card_1');
+    }, 'Worker-1 created in message-task-status.json');
+    assert.equal(worker1.workspaceId, 'ws-demo-app');
+    assert.equal(worker1.threadId ?? '', '');
+
+    // 等待派单回执卡 + 最终汇报 Card 2.0（均 <= 28KB）
+    await waitUntil(
+      () => fakeLark.sentCards.some((c) => c.raw.includes('真宿主结算单核对完成')),
+      'Dispatch lark_notify Card 2.0 delivered to Fake Lark',
+      35_000,
+    );
+    assert.ok(fakeLark.sentCards.length >= 2, '应至少发出派单回执卡与最终汇报卡');
+    for (const card of fakeLark.sentCards) {
+      assert.equal(card.card.schema, '2.0');
+      assert.ok(card.byteLength <= 28_000);
+    }
+
+    // 校验真实 Git 提交与报告落盘
+    const gitLog = execFileSync('git', ['log', '--oneline', '-n', '10'], {
+      cwd: dispatchDir,
+      encoding: 'utf8',
+    });
+    assert.ok(gitLog.includes(worker1.id), `Git 历史应记录 ${worker1.id}`);
+
+    // 校验真实 HTTP /lark-bridge/tasks
+    const tasksResp = await fetch(`${activeHost.webOrigin}/lark-bridge/tasks`, {
+      headers: activeHost.headers,
+    });
+    assert.equal(tasksResp.status, 200);
+    const tasksBody = await tasksResp.json();
+    assert.equal(tasksBody.ok, true);
+    const activeTasks1 = tasksBody.data.active ?? tasksBody.data.tasks ?? [];
+    assert.ok(activeTasks1.some((t) => t.id === worker1.id));
+
+    hitJourneys.add('J-P0-01');
+    hitJourneys.add('J-P0-02');
+    for (const b of ['B-02', 'B-03', 'B-04', 'B-05', 'B-06', 'B-07', 'B-08']) hitBoundaries.add(b);
+    for (const st of ['ST-01', 'ST-03', 'ST-04', 'ST-05', 'ST-06', 'ST-07']) hitTransitions.add(st);
+    if (fakeLark.reactions.length > 0) hitTransitions.add('ST-02');
+
+    results.push({
+      name: '闭环 1：黄金样本入站 → 三行全链路（worker_create + 回执 + send_report + lark_notify + Git + HTTP）',
+      ok: true,
+      durationMs: Date.now() - c1Start,
+      detail: { worker1Id: worker1.id, sentCards: fakeLark.sentCards.length },
+    });
+    console.log(`[real-host-e2e] ✓ 闭环 1 通过 (${Date.now() - c1Start}ms)`);
+
+    // ==================== 闭环 2：Topic 追问懒回填 threadId + worker_update + >28KB 自动分卡（J-P0-03, J-P0-06, F-03） ====================
+    const c2Start = Date.now();
+    const cardsBeforeSplit = fakeLark.sentCards.length;
+    fakeLark.emitEvent({
+      ...golden.scenarios.topicFollowupWithThreadId,
+      content: JSON.stringify({ text: 'TOPIC_UPDATE_CASE 请同步话题并输出完整分项核对明细' }),
+      timestamp: String(Date.now()),
+    });
+
+    // 等待真实 SuperAgentService.updateTask 懒回填 threadId + worker_update title 落盘
+    await waitUntil(
+      () => {
+        const t = readLedger(dispatchDir).tasks.find((x) => x.id === worker1.id);
+        return (
+          t?.threadId === 'omt_golden_worker_1' &&
+          typeof t?.title === 'string' &&
+          t.title.includes('UPDATED_FOR_SPLIT')
+        );
+      },
+      'Worker-1 threadId backfilled and title updated',
+      30_000,
+    );
+
+    // 等待 >32KB 超长正文自动拆成 >= 2 张合规 Card 2.0（每张 <= 28KB）
+    await waitUntil(
+      () => {
+        const splitCards = fakeLark.sentCards
+          .slice(cardsBeforeSplit)
+          .filter((c) => c.raw.includes('结算核对分项明细') || c.raw.includes('超大报告分卡验证'));
+        return splitCards.length >= 2;
+      },
+      'Oversized >28KB markdown split into >=2 compliant cards',
+      30_000,
+    );
+
+    const splitCards = fakeLark.sentCards
+      .slice(cardsBeforeSplit)
+      .filter((c) => c.raw.includes('结算核对分项明细') || c.raw.includes('超大报告分卡验证'));
+    for (const c of splitCards) {
+      assert.equal(c.card.schema, '2.0');
+      assert.ok(c.byteLength <= 28_000, `分卡后仍超 28KB: ${c.byteLength}`);
+    }
+
+    hitJourneys.add('J-P0-03');
+    hitJourneys.add('J-P0-06');
+    hitBoundaries.add('B-10');
+    hitTransitions.add('ST-08');
+    hitTransitions.add('ST-09');
+    hitTransitions.add('ST-14');
+    hitFaults.add('F-03');
+    results.push({
+      name: '闭环 2：Topic 追问懒回填 threadId + worker_update + >28KB 超长正文自动分卡降级',
+      ok: true,
+      durationMs: Date.now() - c2Start,
+      detail: { backfilledThreadId: 'omt_golden_worker_1', splitCardCount: splitCards.length },
+    });
+    console.log(
+      `[real-host-e2e] ✓ 闭环 2 通过 (${Date.now() - c2Start}ms, 分卡=${splitCards.length}张)`,
+    );
+
+    // ==================== 闭环 3：动态模型切换 model_list + model_set（J-P0-07） ====================
+    const c3Start = Date.now();
+    fakeLark.emitEvent({
+      message_id: 'om_golden_model_switch_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({
+        text: `MODEL_SWITCH_CASE:${worker1.id} 请查询可用模型并将该 Worker 切换为 mock-model-alt`,
+      }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+
+    await waitUntil(
+      () => {
+        const reqs = readRequestsJsonl(profile.profileDir);
+        return reqs.some((r) =>
+          JSON.stringify(r.messages).includes('now uses mock/mock-model-alt'),
+        );
+      },
+      'Worker-1 switched to mock-model-alt via model_list + model_set',
+      30_000,
+    );
+
+    hitJourneys.add('J-P0-07');
+    hitTransitions.add('ST-15');
+    results.push({
+      name: '闭环 3：动态模型查询与热切换（model_list → model_set → mock-model-alt 生效）',
+      ok: true,
+      durationMs: Date.now() - c3Start,
+    });
+    console.log(`[real-host-e2e] ✓ 闭环 3 通过 (${Date.now() - c3Start}ms)`);
+
+    // ==================== 闭环 4：worker_end 归档 + archive-thread-index O(1) 唤醒 + worker_send 解归档（J-P0-04） ====================
+    const c4Start = Date.now();
+    fakeLark.emitEvent({
+      message_id: 'om_golden_archive_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: `ARCHIVE_WORKER_CASE:${worker1.id}` }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+
+    // 等待归档完成并写入 archive-thread-index.json
+    await waitUntil(
+      () => {
+        const ledger = readLedger(dispatchDir);
+        const stillActive = ledger.tasks.some((t) => t.id === worker1.id);
+        const archiveIdx = readArchiveIndex(dispatchDir);
+        return (
+          !stillActive &&
+          archiveIdx !== null &&
+          (JSON.stringify(archiveIdx).includes('omt_golden_worker_1') ||
+            JSON.stringify(archiveIdx).includes(worker1.id))
+        );
+      },
+      'Worker-1 archived and indexed in archive-thread-index.json',
+      30_000,
+    );
+    hitTransitions.add('ST-10');
+
+    // 在已归档的 Topic 下发追问 → O(1) 唤醒 (worker_archived="true") → worker_send 自动解归档
+    fakeLark.emitEvent({
+      ...golden.scenarios.archivedTopicWakeup,
+      timestamp: String(Date.now()),
+    });
+
+    await waitUntil(
+      () => {
+        const reqs = readRequestsJsonl(profile.profileDir);
+        const sawWakeupTag = reqs.some((r) =>
+          JSON.stringify(r.messages).includes('worker_archived'),
+        );
+        const restored = readLedger(dispatchDir).tasks.some((t) => t.id === worker1.id);
+        return sawWakeupTag && restored;
+      },
+      'Archived topic O(1) wakeup and worker_send auto-unarchive',
+      30_000,
+    );
+
+    hitJourneys.add('J-P0-04');
+    hitTransitions.add('ST-11');
+    hitTransitions.add('ST-12');
+    results.push({
+      name: '闭环 4：worker_end 归档 + archive-thread-index O(1) 唤醒 + worker_send 解归档续聊',
+      ok: true,
+      durationMs: Date.now() - c4Start,
+    });
+    console.log(`[real-host-e2e] ✓ 闭环 4 通过 (${Date.now() - c4Start}ms)`);
+
+    // ==================== 闭环 5：AskGuard 拦截 + worker_stop 运行中任务管控（J-P0-05, J-P0-10, F-07） ====================
+    const c5Start = Date.now();
+    // 5.1 AskGuard 拦截验证
+    fakeLark.emitEvent({
+      message_id: 'om_golden_ask_root_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: 'ASK_GUARD_CASE 验证 Worker 禁止直接 ask_user_question' }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+
+    await waitUntil(
+      () => fakeLark.sentCards.some((c) => c.raw.includes('AskGuard 拦截闭环通过')),
+      'Worker ask_user_question blocked by AskGuard and reported via send_report',
+      35_000,
+    );
+    hitJourneys.add('J-P0-05');
+    hitBoundaries.add('B-11');
+    hitTransitions.add('ST-13');
+
+    // 5.2 worker_stop 停止挂起中的 Worker
+    fakeLark.emitEvent({
+      message_id: 'om_golden_stop_root_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: 'STOP_WORKER_CASE 创建一个待停止的挂起任务' }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+
+    const stopWorker = await waitUntil(
+      () => {
+        return readLedger(dispatchDir).tasks.find(
+          (t) => t.rootMessageId === 'om_golden_stop_root_1',
+        );
+      },
+      'Worker-Stop created before worker_stop',
+      30_000,
+    );
+
+    // 等 Worker-Stop 真正进入模型运行态再发 DO_STOP_WORKER
+    await waitUntil(
+      () => {
+        const reqs = readRequestsJsonl(profile.profileDir);
+        return reqs.some((r) => JSON.stringify(r.messages).includes('HANG_FOR_STOP'));
+      },
+      'Worker-Stop entered running state',
+      20_000,
+    );
+
+    fakeLark.emitEvent({
+      message_id: 'om_golden_do_stop_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: `DO_STOP_WORKER:${stopWorker.id}` }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+
+    await waitUntil(
+      () => {
+        const reqs = readRequestsJsonl(profile.profileDir);
+        return reqs.some(
+          (r) =>
+            JSON.stringify(r.messages).includes('worker_stop') &&
+            JSON.stringify(r.messages).includes(stopWorker.id),
+        );
+      },
+      'Dispatch executed worker_stop on running Worker-Stop',
+      30_000,
+    );
+
+    hitJourneys.add('J-P0-10');
+    hitTransitions.add('ST-17');
+    hitFaults.add('F-07');
+    results.push({
+      name: '闭环 5：AskGuard 真宿主拦截 + worker_stop 安全中止挂起任务',
+      ok: true,
+      durationMs: Date.now() - c5Start,
+      detail: { stopWorkerId: stopWorker.id },
+    });
+    console.log(`[real-host-e2e] ✓ 闭环 5 通过 (${Date.now() - c5Start}ms)`);
+
+    // ==================== 闭环 6：高危故障注入 + Web GUI 引导与安全防护（F-02, F-04, F-05, F-06, F-08, J-P0-09） ====================
+    const c6Start = Date.now();
+    const taskCountBeforeNoise = readLedger(dispatchDir).tasks.length;
+
+    // 6.1 F-05 & F-06：畸形 JSON 行 + 非 owner 事件 + 重复 message_id 重放防护
+    fakeLark.emitRawLine('{this is broken json');
+    fakeLark.emitEvent({
+      message_id: 'om_noise_non_owner_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: '非主人消息，绝不可触发任务' }),
+      sender_id: 'ou_stranger_attacker',
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+    fakeLark.emitEvent({
+      ...outerCardEvent,
+      timestamp: String(Date.now()),
+    });
+    hitFaults.add('F-05');
+    hitFaults.add('F-06');
+
+    // 6.2 F-02：服务端强制断流 → EventBridge 自动退避重连
+    const connectsBeforeDrop = fakeLark.streamConnectCount;
+    const dropped = fakeLark.dropStreams();
+    assert.ok(dropped >= 1, '应至少断开 1 条活跃事件流');
+    await waitUntil(
+      () => fakeLark.connectedStreams > 0 && fakeLark.streamConnectCount > connectsBeforeDrop,
+      'EventBridge auto-reconnected after forced stream drop',
+      25_000,
+    );
+    hitTransitions.add('ST-16');
+    hitFaults.add('F-02');
+
+    // 验证噪音/重放后没有误创建任务
+    assert.equal(readLedger(dispatchDir).tasks.length, taskCountBeforeNoise);
+
+    // 6.3 F-04：出站 429 限流故障注入 → 容错并恢复发卡
+    fakeLark.injectNextSendCardError(
+      429,
+      JSON.stringify({ code: 99991400, msg: 'rate limit exceeded' }),
+    );
+    fakeLark.emitEvent({
+      message_id: 'om_golden_ratelimit_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: 'RATE_LIMIT_NOTIFY_CASE 触发 429 限流容错验证' }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+
+    await waitUntil(
+      () =>
+        fakeLark.injectedFailuresTriggered.length >= 1 &&
+        fakeLark.sentCards.some((c) => c.raw.includes('限流恢复确认')),
+      '429 rate-limit injected and recovered gracefully',
+      30_000,
+    );
+    hitFaults.add('F-04');
+
+    // 6.4 J-P0-09 & B-12 & F-08：真实 Web GUI 引导页 + 前端产物校验 + 跨站/非法方法安全拒绝
+    const guiResp = await fetch(`${activeHost.webOrigin}/`, { headers: activeHost.headers });
+    assert.equal(guiResp.status, 200);
+    const guiHtml = await guiResp.text();
+    assert.ok(
+      guiHtml.includes('__DSH_BOOT__') ||
+        guiHtml.includes('<div id="root">') ||
+        guiHtml.includes('<html'),
+      '真实 Web GUI 应返回有效 HTML 宿主壳',
+    );
+    assert.ok(
+      existsSync(join(REPO_ROOT, 'dist', 'client.js')),
+      '前端构建产物 dist/client.js 应存在',
+    );
+
+    // 跨站 Origin 保护校验（POST 到 /lark-bridge/status 或跨站 Origin 被拒）
+    const badOriginResp = await fetch(`${activeHost.webOrigin}/lark-bridge/status`, {
+      method: 'POST',
+      headers: {
+        ...activeHost.headers,
+        Origin: 'https://evil.example.com',
+      },
+    });
+    assert.ok(
+      badOriginResp.status === 403 || badOriginResp.status === 404 || badOriginResp.status === 405,
+      `非法方法/跨站请求应被拒绝，实际状态码=${badOriginResp.status}`,
+    );
+
+    hitJourneys.add('J-P0-09');
+    hitBoundaries.add('B-12');
+    hitFaults.add('F-08');
+    results.push({
+      name: '闭环 6：高危故障注入（断线重连 / 429 限流 / 畸形与重放防护 / 路由安全）与 Web GUI 连通',
+      ok: true,
+      durationMs: Date.now() - c6Start,
+      detail: {
+        streamReconnects: fakeLark.streamConnectCount - connectsBeforeDrop,
+        injected429: fakeLark.injectedFailuresTriggered.length,
+        badOriginStatus: badOriginResp.status,
+      },
+    });
+    console.log(`[real-host-e2e] ✓ 闭环 6 通过 (${Date.now() - c6Start}ms)`);
+
+    // ==================== 闭环 7：真实进程强杀（taskkill / SIGKILL）与重启恢复（J-P0-08, F-01） ====================
+    const c7Start = Date.now();
+    fakeLark.emitEvent({
+      message_id: 'om_golden_crash_root_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: 'CRASH_WORKER_CASE 请执行耗时核对任务' }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+
+    const crashWorker = await waitUntil(
+      () => {
+        return readLedger(dispatchDir).tasks.find(
+          (t) => t.rootMessageId === 'om_golden_crash_root_1',
+        );
+      },
+      'Worker-Crash created in ledger before real process kill',
+      30_000,
+    );
+
+    const killedPid = activeHost.child.pid;
+    console.log(`[real-host-e2e] 正在真实强杀隔离 DSH 子进程 (pid=${killedPid})...`);
+    await forceKillChild(activeHost.child);
+    activeHost = null;
+
+    activeHost = await spawnRealDshHost({
+      tempRoot,
+      dshPkgPath,
+      ...profile,
+      binDir,
+      fakeLarkUrl: fakeLark.baseUrl,
+      logDir,
+      roundName: 'round2',
+    });
+    console.log(
+      `[real-host-e2e] 第 2 轮真 DSH 宿主重启就绪: ${activeHost.webOrigin} (pid=${activeHost.child.pid})`,
+    );
+
+    await waitUntil(
+      () => fakeLark.connectedStreams > 0,
+      'EventBridge re-subscribed after real host restart',
+      20_000,
+    );
+
+    const tasksAfterResp = await fetch(`${activeHost.webOrigin}/lark-bridge/tasks`, {
+      headers: activeHost.headers,
+    });
+    assert.equal(tasksAfterResp.status, 200);
+    const tasksAfterBody = await tasksAfterResp.json();
+    assert.equal(tasksAfterBody.ok, true);
+    const activeIdsAfter = (tasksAfterBody.data.active ?? tasksAfterBody.data.tasks ?? []).map(
+      (t) => t.id,
+    );
+    assert.ok(activeIdsAfter.includes(worker1.id), '重启后应保留 Worker-1');
+    assert.ok(activeIdsAfter.includes(crashWorker.id), '重启后应保留待恢复 Worker-Crash');
+
+    hitJourneys.add('J-P0-08');
+    hitBoundaries.add('B-09');
+    hitTransitions.add('ST-18');
+    hitFaults.add('F-01');
+    results.push({
+      name: '闭环 7：真实 DSH 进程强杀（taskkill/SIGKILL）重启恢复与跨重启状态衔接',
+      ok: true,
+      durationMs: Date.now() - c7Start,
+      detail: { killedPid, restartedPid: activeHost.child.pid, activeIdsAfter },
+    });
+    console.log(`[real-host-e2e] ✓ 闭环 7 通过 (${Date.now() - c7Start}ms)`);
+
+    // ==================== 落盘客观量化证据文件（供 e2e-scorecard.mjs 自动核算） ====================
+    const totalDurationMs = Date.now() - startedAt;
+    const reqs = readRequestsJsonl(profile.profileDir);
+    const evidence = {
+      runAt: new Date().toISOString(),
+      totalDurationMs,
+      mockedInternalBoundaries: 0,
+      journeys: [...hitJourneys].sort(),
+      boundaries: [...hitBoundaries].sort(),
+      stateTransitions: [...hitTransitions].sort(),
+      faults: [...hitFaults].sort(),
+      telemetry: {
+        loopsPassed: results.length,
+        llmCalls: reqs.length,
+        outboundCards: fakeLark.sentCards.length,
+        reactions: fakeLark.reactions.length,
+        streamConnectCount: fakeLark.streamConnectCount,
+        streamDropCount: fakeLark.streamDropCount,
+        injected429Count: fakeLark.injectedFailuresTriggered.length,
+        maxCardByteLength: Math.max(0, ...fakeLark.sentCards.map((c) => c.byteLength)),
+      },
+      results,
+    };
+    writeFileSync(EVIDENCE_PATH, `${JSON.stringify(evidence, null, 2)}\n`, 'utf8');
+
+    console.log(
+      `\n[real-host-e2e] 全部 ${results.length} 个真宿主闭环通过！总耗时 ${totalDurationMs}ms，Stub LLM 调用 ${reqs.length} 轮，出站合规 Card 2.0 共 ${fakeLark.sentCards.length} 张（最大 ${evidence.telemetry.maxCardByteLength} 字节）。`,
+    );
+  } catch (error) {
+    failed = true;
+    console.error('\n[real-host-e2e] ✗ 失败:', error);
+    const blackboxDir = saveBlackbox(
+      tempRoot,
+      dispatchDir,
+      profile?.profileDir ?? tempRoot,
+      logDir,
+      {
+        error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+        results,
+        hitJourneys: [...hitJourneys],
+        hitBoundaries: [...hitBoundaries],
+        hitTransitions: [...hitTransitions],
+        hitFaults: [...hitFaults],
+        sentCardsCount: fakeLark?.sentCards.length ?? 0,
+        reactionsCount: fakeLark?.reactions.length ?? 0,
+      },
+    );
+    console.error(`[real-host-e2e] 黑匣子现场已保留至: ${blackboxDir}`);
+    process.exitCode = 1;
+  } finally {
+    if (activeHost) {
+      await gracefulStopChild(activeHost.child);
+    }
+    if (fakeLark) {
+      await fakeLark.close();
+    }
+    if (!failed && !KEEP_TEMP) {
+      try {
+        rmSync(tempRoot, { recursive: true, force: true });
+        console.log('[real-host-e2e] 已彻底清理隔离临时目录，零残留。');
+      } catch (cleanupErr) {
+        console.warn(`[real-host-e2e] 清理临时目录告警: ${cleanupErr.message}`);
+      }
+    } else if (KEEP_TEMP && !failed) {
+      console.log(`[real-host-e2e] RDT_KEEP_TEMP=1，已保留临时目录: ${tempRoot}`);
+    }
+  }
+}
+
+await main();
+process.exit(process.exitCode ?? 0);

@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "description": "E2E-C5 客观量化真值清单（固定分母）：所有 P0 核心旅程、跨行/宿主真实边界边、关键状态迁移与高危故障模式均在此登记，由 scripts/e2e-scorecard.mjs 自动对照实跑证据计分。",
+  "journeys": [
+    {
+      "id": "J-P0-01",
+      "priority": "P0",
+      "name": "黄金外层转发卡片+167ms引用附言合批 → worker_create + 确定性派单回执卡 + 落盘与真实 Git 提交"
+    },
+    {
+      "id": "J-P0-02",
+      "priority": "P0",
+      "name": "Worker send_report 落盘报告 + <task_session_message> 回传 → Dispatch lark_notify 合规 Card 2.0 回复原 Topic"
+    },
+    {
+      "id": "J-P0-03",
+      "priority": "P0",
+      "name": "Topic 内追问触发真实 SuperAgentService.updateTask 懒回填 threadId 到台账"
+    },
+    {
+      "id": "J-P0-04",
+      "priority": "P0",
+      "name": "worker_end 归档生成 archive-thread-index.json + 已归档话题 O(1) 唤醒 + worker_send 自动解归档续聊"
+    },
+    {
+      "id": "J-P0-05",
+      "priority": "P0",
+      "name": "Worker 侧 AskGuard (tools/before-execute) 拦截禁止直接提问并放行合法工具"
+    },
+    {
+      "id": "J-P0-06",
+      "priority": "P0",
+      "name": "lark_notify 超大 Markdown (>28KB) 自动分卡降级，确保每张出站 Card 2.0 <= 28KB"
+    },
+    {
+      "id": "J-P0-07",
+      "priority": "P0",
+      "name": "Dispatch 动态模型管理闭环（model_list 列表查询 + model_set 切换模型）"
+    },
+    {
+      "id": "J-P0-08",
+      "priority": "P0",
+      "name": "真实 DSH 进程强杀（taskkill/SIGKILL）重启恢复与跨重启台账/路由衔接（零误报已完成任务）"
+    },
+    {
+      "id": "J-P0-09",
+      "priority": "P0",
+      "name": "真实 DSH Web GUI 首页引导 (__DSH_BOOT__) 与 /lark-bridge/* HTTP 路由连通校验"
+    },
+    {
+      "id": "J-P0-10",
+      "priority": "P0",
+      "name": "运行中 Worker 管控闭环（worker_update 更新描述 + worker_stop 停止执行中任务）"
+    }
+  ],
+  "boundaries": [
+    { "id": "B-01", "name": "Fake Lark NDJSON 事件流 → EventBridge" },
+    { "id": "B-02", "name": "EventBridge → 真实 DSH SessionManager / Agent 消息注入" },
+    { "id": "B-03", "name": "Dispatch Agent → 真实 ToolExecutionPipeline → sa-dispatch 工具集" },
+    {
+      "id": "B-04",
+      "name": "sa-dispatch → lark-super-agent (SuperAgentService 台账落盘 + 真实 Git)"
+    },
+    { "id": "B-05", "name": "tools/post-execute Hook → 主行 dispatch-receipt 自动发派单回执卡" },
+    {
+      "id": "B-06",
+      "name": "Worker Agent → lark-super-agent (send_report) → Dispatch <task_session_message>"
+    },
+    { "id": "B-07", "name": "Dispatch Agent → 主行 lark_notify → Card 2.0 出站与超限拆卡" },
+    {
+      "id": "B-08",
+      "name": "真实 DSH webServer → /lark-bridge/status & /lark-bridge/tasks HTTP 路由"
+    },
+    { "id": "B-09", "name": "真实 DSH WorkspaceRegistry + SessionPersistence 跨进程强杀重启恢复" },
+    { "id": "B-10", "name": "EventBridge → SuperAgentService.updateTask (threadId 懒回填)" },
+    { "id": "B-11", "name": "Worker tools/before-execute → lark-super-agent AskGuard 拦截边界" },
+    { "id": "B-12", "name": "真实 DSH Web GUI 首页 → 前端产物 dist/client.js 装载边界" }
+  ],
+  "stateTransitions": [
+    { "id": "ST-01", "name": "入站事件聚簇窗口合并（outerForwardedCard + 167ms quoted comment）" },
+    { "id": "ST-02", "name": "入站消息表情贴标（Get / Typing 等表情记录）" },
+    { "id": "ST-03", "name": "Worker 状态：none → created (worker_create)" },
+    { "id": "ST-04", "name": "派单回执卡自动触发（tools/post-execute → interactive card）" },
+    { "id": "ST-05", "name": "Worker 状态：created → running（开始真实模型回合）" },
+    {
+      "id": "ST-06",
+      "name": "Worker 汇报：running → reported（send_report 落盘 + 回传 Dispatch）"
+    },
+    { "id": "ST-07", "name": "Dispatch 通知：reported → notified（lark_notify 回复原 Topic）" },
+    { "id": "ST-08", "name": "Topic 追问：threadId empty → backfilled（懒回填落盘）" },
+    { "id": "ST-09", "name": "Worker 描述更新：active → updated（worker_update）" },
+    {
+      "id": "ST-10",
+      "name": "Worker 归档：active → archived（worker_end + archive-thread-index.json）"
+    },
+    {
+      "id": "ST-11",
+      "name": "已归档话题唤醒：archived → wakeup_tagged（worker_archived=\"true\"）"
+    },
+    { "id": "ST-12", "name": "Worker 解归档：archived → active（worker_send 自动恢复台账）" },
+    { "id": "ST-13", "name": "AskGuard 拦截：ask_user_question → blocked" },
+    { "id": "ST-14", "name": "超长汇报分卡：>28KB markdown → multi_card_split" },
+    { "id": "ST-15", "name": "模型热切换：model_list → model_set" },
+    { "id": "ST-16", "name": "消费者断线重连：connected → disconnected → reconnected" },
+    { "id": "ST-17", "name": "Worker 强停：running → stopped（worker_stop）" },
+    { "id": "ST-18", "name": "宿主崩溃重启：killed → restarted_and_synced" }
+  ],
+  "faults": [
+    { "id": "F-01", "name": "真实 DSH 进程强杀（taskkill/SIGKILL）重启恢复且零误报已完成任务" },
+    { "id": "F-02", "name": "飞书事件流服务端强制断线 → EventBridge 自动退避重连并恢复消费" },
+    { "id": "F-03", "name": "lark_notify 超大正文 (>28KB) 自动分卡降级，无 400 拒收" },
+    { "id": "F-04", "name": "飞书出站瞬态 429 限流故障注入 → 容错不崩溃且后续通知恢复正常" },
+    { "id": "F-05", "name": "非 owner / 畸形 JSON / 空内容事件入站防护（零崩溃、零误注入）" },
+    { "id": "F-06", "name": "重复 message_id 飞书事件重放幂等去重防护" },
+    { "id": "F-07", "name": "运行中挂起 Worker 通过 worker_stop 安全中止" },
+    { "id": "F-08", "name": "HTTP 路由安全保护（非法方法 / 跨站 Origin 准确拒绝）" }
+  ]
+}

@@ -10,3 +10,7 @@ Thumbs.db
 # Spec Kit: extension dev cache; nested worktrees (each is a full checkout, committed on its own branch)
 .specify/extensions/*/.specify-dev/
 worktrees/
+
+# Real-host Hermetic E2E runtime artifacts
+.dsh/skills/real-device-test/last-run-evidence.json
+.dsh/skills/real-device-test/last-scorecard.json

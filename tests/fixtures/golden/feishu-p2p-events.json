@@ -1,0 +1,52 @@
+{
+  "description": "脱敏真实飞书 P2P 入站事件黄金录制样本，用于 Hermetic E2E 回放，锁定飞书真实字段契约。",
+  "ownerOpenId": "ou_golden_owner_001",
+  "scenarios": {
+    "outerForwardedCardWithQuotedComment": [
+      {
+        "message_id": "om_golden_mail_card_1",
+        "chat_type": "p2p",
+        "sender_id": "ou_golden_owner_001",
+        "sender_type": "user",
+        "message_type": "interactive",
+        "content": "<card title=\"【请贵方确认】项目结算单\">请核对本月结算明细并给出回复措辞</card>",
+        "offsetMs": 0
+      },
+      {
+        "message_id": "om_golden_mail_comment_2",
+        "chat_type": "p2p",
+        "sender_id": "ou_golden_owner_001",
+        "sender_type": "user",
+        "message_type": "text",
+        "root_id": "om_golden_mail_card_1",
+        "reply_to": "om_golden_mail_card_1",
+        "content": "请开一个 Worker 帮我核对并起草回复措辞",
+        "offsetMs": 167
+      }
+    ],
+    "topicFollowupWithThreadId": {
+      "message_id": "om_golden_topic_reply_3",
+      "chat_type": "p2p",
+      "sender_id": "ou_golden_owner_001",
+      "sender_type": "user",
+      "message_type": "text",
+      "thread_id": "omt_golden_worker_1",
+      "root_id": "om_golden_mail_card_1",
+      "reply_to": "om_golden_mail_card_1",
+      "content": "补充一句：把违约金条款也顺便核对一下",
+      "offsetMs": 5000
+    },
+    "archivedTopicWakeup": {
+      "message_id": "om_golden_topic_wakeup_4",
+      "chat_type": "p2p",
+      "sender_id": "ou_golden_owner_001",
+      "sender_type": "user",
+      "message_type": "text",
+      "thread_id": "omt_golden_worker_1",
+      "root_id": "om_golden_mail_card_1",
+      "reply_to": "om_golden_mail_card_1",
+      "content": "重新唤醒一下，对方又发了补充附件",
+      "offsetMs": 12000
+    }
+  }
+}

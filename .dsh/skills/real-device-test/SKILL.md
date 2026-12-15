@@ -1,166 +1,54 @@
 ---
 name: real-device-test
-description: 在真实 DSH 宿主上端到端测试本插件，验证插件在 DSH 中的实际表现时使用。
+description: 在 100% 隔离的真实 DSH 宿主上运行封闭式端到端测试（Hermetic E2E · 第 4 层），验证三行插件真实构建产物在真实宿主内的全链路闭环、进程强杀重启恢复与 Web GUI 连通性。
 ---
 
-# real-device-test
+# real-device-test（真宿主封闭式端到端测试 · 第 4 层）
 
-单元测试使用模拟的 `ctx`。本 skill 在真实宿主中验证四类问题：
+本 skill 直接在真实 `@deepseek-ai/dsh` 宿主子进程中加载仓库构建产物 `dist/`（三行后端 `.mjs` + 前端 `dist/client.js`），通过本机确定性 Stub LLM 与 Fake Lark Server 完成 100% 离线、零费用、零外网、零生产干扰的端到端验收。
 
-| 类别 | 验证内容 |
+## 最高安全红线
+
+- **绝不触碰本机正在运行的生产 DSH / `lark-sa` 服务**：每次运行都在 `os.tmpdir()` 下创建独立临时目录、独立 `DSH_HOME` / profile、独立 `fake-appdata`、随机空闲端口（`127.0.0.1:0`）与独立 `lark-cli` 垫片。
+- **彻底清理所有测试子进程**：无论通过或失败，退出时仅终止本次测试自己拉起的子进程树（绝不触碰任何外部进程）；通过后自动删除临时目录，失败时自动将完整黑匣子现场归集到 `<tempRoot>/blackbox/`。
+
+## 一键运行
+
+```sh
+# 前置：确保 dist/ 已最新构建
+npm run build
+
+# 运行 L4 真宿主封闭式端到端测试
+npm run test:e2e:real-host
+
+# 调试模式：即使通过也保留临时沙箱目录
+RDT_KEEP_TEMP=1 npm run test:e2e:real-host
+```
+
+## 基础设施组成（`scripts/`）
+
+| 文件 | 职责 |
 | --- | --- |
-| A 宿主装载 | profile 创建、插件安装、插件激活、已安装 dist 与仓库一致 |
-| B 后端链路 | mock 模型驱动真实对话，工具调用、配置热更新、配置错误 |
-| C 前端展示 | 在 GUI 中发消息、查看工具卡片、插件详情页 |
-| D 宿主漂移 | 宿主接口或行为与插件假设不一致 |
+| `scripts/run-test.mjs` | 总编排器：搭建隔离沙箱（真实 Git + `workspaces.json` + 独立 `DSH_HOME` + `lark-cli` 垫片），依次执行三大真宿主闭环、终态断言、黑匣子留证与自动清理 |
+| `scripts/dsh-host-worker.mjs` | 独立可强杀的真 DSH 宿主子进程入口，调用 `@deepseek-ai/dsh` 的 `runProfile` 启动真实宿主并输出就绪信号 `RDT_HOST_READY` |
+| `scripts/mock-provider.mjs` | 本机确定性 Stub LLM 插件（真实 `LlmAdapter`），零费用、毫秒级按剧本返回 `worker_create` / `send_report` / `lark_notify` 工具调用，并将每次模型请求落盘到 `requests.jsonl` |
+| `scripts/fake-lark-server.mjs` | 本机 Fake Lark HTTP Server（`127.0.0.1:0`），接管鉴权、NDJSON 长连接事件流（回放 `tests/fixtures/golden/feishu-p2p-events.json`）、Card 2.0 体积（`<= 28KB`）与结构校验及表情流水 |
+| `scripts/lark-cli-shim.mjs` | 隔离 `lark-cli` 垫片，通过子进程临时 `PATH` + `fake-appdata` 物理隔绝系统原生 `lark-cli.exe`，把所有 CLI 命令转发到本机 Fake Lark Server |
 
-用例随功能变化。每轮按 [cases.md](references/cases.md) 的方法推导，`scripts/` 是可直接运行的参考实现，按需扩展。
+## 当前实跑闭环
 
-全程只读插件代码。发现缺陷写入报告，另开分支修复。
-
-## 阶段 0：准备
-
-1. 在仓库运行 `pnpm i && pnpm check`，确保 `dist/` 对应当前代码。构建是迭代动作，后续改代码只需再跑一次 `pnpm build`。
-2. 确认 `playwright` 已安装。脚本用 `channel: 'chrome'` 启动本机 Chrome，无需下载浏览器。
-
-## 阶段 1：搭建环境（A）
-
-```sh
-bash .dsh/skills/real-device-test/scripts/setup-env.sh <仓库绝对路径> [profile名]
-```
-
-脚本依次完成：
-
-1. 对齐宿主版本：
-   - 期望版本取 `package.json` 中 `@deepseek-ai/dsh-agent` 的版本，`RDT_DSH_VERSION` 可覆盖。
-   - 全局 `dsh` 版本一致时直接使用。
-   - 版本不一致时安装到 `~/.dsh-local/dsh-<版本>`，全局安装保持不变。
-2. 创建 profile，默认名为 `rdt-<日期>`。
-3. 用 `dsh plugin add` 以链接方式安装当前检出，`node_modules` 指向仓库。
-4. 写隔离配置 `cordis.patch.yml`：
-   - 停用真实模型，加载 mock provider。
-   - 会话、存储、凭据写入 profile 目录。
-   - 跳过宿主的欢迎弹窗。
-   - 启用 HMR 并监听仓库 `dist`，构建后自动替换插件。
-5. 复制 `mock-provider.mjs` 与 `run-test.mjs` 到 profile 目录。
-6. 注册测试工作区。
-
-脚本结尾打印后续命令。使用本地宿主时，先执行其中的 `export PATH=... RDT_DSH_PKG=...`。
-
-## 阶段 2：后端用例（A、B）
-
-```sh
-cd <profile目录>
-node run-test.mjs
-```
-
-- 驱动用宿主的 `runProfile` 启动 profile，以会话落盘事件作为断言依据。
-- 结果写入 `results.json`。全部通过时退出码为 0。
-- 首个用例检查装载。装载失败时中止后续用例。
-
-当前用例：
-
-| 用例 | 断言 |
+| 闭环 | 验证内容 |
 | --- | --- |
-| A1 装载 | 插件已激活，加载的版本和 dist 哈希与仓库一致 |
-| B1 工具调用 | 请求携带 `demo_echo`，工具结果为 `[rdt] (session <id>) hello` |
-| B2 热更新 | 修改 `prefix` 后回显使用新前缀，插件实例不变 |
-| B3 关闭工具 | `demoEnabled: false` 时请求不含 `demo_echo` |
-| B4 配置错误 | 未知配置键使插件加载失败，恢复后重新激活 |
-| B5 热重载不重启 | 改 `prefix`、关开 `demoEnabled` 后 `fiber.uid` 不变，工具说明随新前缀重新注册 |
+| 闭环 1：真宿主三行全链路 | 真实 DSH 启动并加载 `dist/` 三行产物 → `GET /lark-bridge/status` 就绪 → 回放脱敏黄金样本（外层转发卡片 + 167ms 带真实 `root_id` 引用附言）→ `EventBridge` 合批 → Dispatch 调真实 `worker_create`（发派单回执卡 + 落盘台账 + 真实 Git 提交）→ Worker 调真实 `send_report` 落盘报告并投递 `<task_session_message>` → Dispatch 调真实 `lark_notify` 向原根消息发合规 Card 2.0（`schema: "2.0"`, `<= 28KB`）→ 真实 HTTP `GET /lark-bridge/tasks` 返回活跃任务 |
+| 闭环 2：真实进程强杀与重启恢复 | 创建运行中挂起的 Worker-2 → 真实强杀第 1 轮测试 DSH 子进程（Windows `taskkill /F /T /PID` / POSIX `SIGKILL`）→ 复用同一隔离 `DSH_HOME` 重新拉起第 2 轮真 DSH → 验证 `EventBridge` 重连、跨重启台账与 `/lark-bridge/tasks` 状态衔接完整，且零误报已完成任务 |
+| 闭环 3：真实 Web GUI 连通性 | 访问真实宿主 Web GUI 首页 `GET /`，校验 `200 OK` 与 `window.__DSH_BOOT__` 宿主引导注入 |
 
-mock provider 的约定：
+## 黑匣子排障现场
 
-- 用户消息含 `ECHO_CASE:<文本>` 时，模型调用 `demo_echo`，再把工具结果作为回复。
-- 其他消息回复「mock：已收到」。
-- 每个请求追加到 `requests.jsonl`，用于核对请求内容。
+任一断言失败时，编排器自动把以下文件归集到 `<tempRoot>/blackbox/` 并打印路径：
 
-## 迭代：重建后在运行实例中查看效果（A、B）
-
-搭建后实例保持运行。改完插件代码，构建一次即可让同一实例加载新代码：
-
-```sh
-pnpm build        # 或 pnpm dev，持续监听 src
-```
-
-- 宿主监听仓库 `dist`，构建完成即替换后端插件；前端产物由宿主轮询后自动替换，页面无需刷新。
-- 不重装插件，不重启宿主；启动脚本只在轮次开始时执行一次。
-- 替换会重建插件实例，配置热更新（B2、B5）的「实例不变」断言只在一次运行内有效。
-
-验证一次热更新：
-
-1. 记录 GUI 进程号：`netstat -ano | grep ":<端口> " | grep LISTENING`。
-2. 修改 `src/tools.ts` 中 `lark_notify` 的 `description` 文本。
-3. 运行 `pnpm build`，等宿主替换完成。
-4. 在 GUI 里发送任意消息，让模型请求携带工具表。
-5. 在 profile 的 `requests.jsonl` 最新一条中查看 `tools`，预期 `lark_notify` 的 `description` 为新文本，进程号不变。
-
-profile 的插件配置需使用本插件的键（`workspaceRoot`、`sessionTitle`、`authCheckOnStartup`）。模板的 `prefix`、`demoEnabled` 会让插件加载失败，验证热更新前先改配置。
-
-构建失败或替换失败的处理见 [pitfalls.md](references/pitfalls.md)。
-
-## 阶段 3：浏览器用例（C）
-
-1. 启动 GUI：
-
-   ```sh
-   eval $(bash .dsh/skills/real-device-test/scripts/gui-up.sh <profile名>)
-   ```
-
-2. 在仓库内运行浏览器驱动，它用无头 Chrome 打开 `$RDT_GUI_URL`：
-
-   ```sh
-   node .dsh/skills/real-device-test/scripts/browser-test.mjs
-   ```
-
-   - 结果写入 `<profile目录>/browser-results.json`，全部通过时退出码为 0。
-   - 截图写入 `<profile目录>/shots/`。
-   - `RDT_HEADLESS=0` 时显示浏览器，便于观察失败现场。
-
-3. 当前用例：
-
-| 用例 | 操作 | 断言 |
-| --- | --- | --- |
-| C1 对话冒烟 | 在工作区输入 `ECHO_CASE:gui` 并发送 | 回复含 `mock：工具返回 [`，展开本轮后出现 `demo_echo` 工具卡片 |
-| C2 插件页 | 打开插件页 | 已安装插件列出被测插件，启用开关为开 |
-| C3 前端示例 | 在已打开的会话中查看输入区上方 | 示例行可见，点击按钮后计数递增 |
-| C4 配置页保存 | 插件页 → 包详情 → 行“配置”，改前缀并保存，再新建会话发送 `ECHO_CASE:<新前缀>` | `cordis.patch.yml` 写入新前缀，回显使用新前缀，GUI 不重启 |
-| C5 非法前缀 | 在配置页输入空白前缀 | 输入框标红并提示，保存按钮禁用，配置不变 |
-
-新增流程时在 `browser-test.mjs` 中加一个 `check('<编号> <名称>', fn)`。界面标签的定位依据见 [pitfalls.md](references/pitfalls.md)。
-
-4. 每个流程后脚本自动截图到 `shots/`。
-
-## 阶段 4：宿主漂移（D）
-
-- 写断言前先读宿主源码确认事实：`<宿主目录>/node_modules/@deepseek-ai/*/lib/`。
-- 断言失败时先区分两种原因：
-  - 插件缺陷。
-  - 驱动的假设已过时。查看会话 jsonl 与 `requests.jsonl` 的真实内容。
-- 宿主升级后先跑 A1，再跑其余用例。
-- 已知漂移点见 [pitfalls.md](references/pitfalls.md)。
-
-## 阶段 5：报告与清理
-
-1. 按 [cases.md](references/cases.md) 末尾的结构写报告，保存截图与结果文件。
-2. 结束 GUI 进程：用 `netstat -ano` 找到 GUI 端口的 PID，再 `taskkill //F //T //PID <pid>`。
-3. 浏览器驱动会自行关闭浏览器，无需清理页面。
-4. 删除 profile：`rm -rf <profile目录>`。下一轮重新搭建。
-
-## 环境变量
-
-所有变量都可省略。
-
-| 变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `RDT_REPO` | 无，`run-test.mjs` 与 `browser-test.mjs` 必填 | 插件仓库绝对路径 |
-| `RDT_PROFILE_DIR` | 脚本所在目录 | profile 目录 |
-| `RDT_PROFILE` | profile 目录名 | profile 名 |
-| `RDT_DSH_PKG` | 全局宿主 | 宿主 `package.json` 路径 |
-| `RDT_DSH_VERSION` | `dsh-agent` 的版本 | 指定宿主版本 |
-| `RDT_GUI_PORT` | `3210` | GUI 端口 |
-| `RDT_GUI_WAIT` | `90` | 等待 GUI 启动的秒数 |
-| `RDT_GUI_URL` | 无，`browser-test.mjs` 必填 | `gui-up.sh` 导出的带 token 地址 |
-| `RDT_SHOTS` | `<profile目录>/shots` | 截图目录 |
-| `RDT_HEADLESS` | 无头 | 设为 `0` 时显示浏览器 |
-| `RDT_KEEPALIVE` | 无 | 设为 `1` 时驱动结束后保留运行时 |
+- `logs/host-round*-stdout.log` / `stderr.log`：真实 DSH 宿主进程输出
+- `logs/inbound-events.jsonl` / `outbound-cards.jsonl` / `reactions.jsonl`：Fake Lark 全量收发流水
+- `requests.jsonl`：Stub LLM 完整请求上下文与工具表流水
+- `message-task-status.json` 与 `lark-bridge-logs/`：调度工作区真实台账与运行时日志
+- `summary.json`：已通过闭环与失败错误摘要
