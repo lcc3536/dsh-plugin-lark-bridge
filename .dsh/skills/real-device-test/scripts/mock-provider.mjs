@@ -45,6 +45,7 @@ export function apply(ctx) {
   class SuperAgentStubLlm extends LlmAdapter {
     calls = [];
     doneFlags = new Set();
+    workerRoles = new Map();
 
     providerInfo(id) {
       return { id, name: 'Hermetic E2E Stub LLM' };
@@ -63,8 +64,8 @@ export function apply(ctx) {
         id: model,
         name: model,
         inputModalities: ['text'],
-        contextWindow: 128_000,
-        maxOutputTokens: 8_192,
+        context: { contextWindow: 128_000 },
+        defaultMaxTokens: 8_192,
       };
     }
 
@@ -118,9 +119,23 @@ export function apply(ctx) {
 
       // ==================== 分支 A：Dispatch 调度会话剧本 ====================
       if (toolNames.has('worker_create') && toolNames.has('lark_notify')) {
+        // 维护 workerId -> alpha/beta 角色映射（从历史 tool-result 提取）
+        for (const msg of o.messages) {
+          if (msg.role === 'tool' && typeof msg.toolCallId === 'string') {
+            const txt = blockTexts(msg.content).join('\n');
+            const m = /created worker (worker-[0-9a-zA-Z-]+)/.exec(txt);
+            if (m) {
+              if (msg.toolCallId.startsWith('stub-create-alpha-')) {
+                this.workerRoles.set(m[1], 'alpha');
+              } else if (msg.toolCallId.startsWith('stub-create-beta-')) {
+                this.workerRoles.set(m[1], 'beta');
+              }
+            }
+          }
+        }
         // A0. 工具结果续接多步剧本
         if (hasToolResult) {
-          // A0.1 model_list 返回后立刻调 model_set 切到 mock-model-alt
+          // A0.1 model_list 返回后先切 Worker 模型，再省略 worker_id 切 Dispatch 自身模型（真宿主防死锁回归）
           if (lastToolText.includes('mock-model-alt') && !this.doneFlags.has('model_set_done')) {
             this.doneFlags.add('model_set_done');
             const targetMatch = /MODEL_SWITCH_CASE:(worker-[0-9a-zA-Z-]+)/.exec(allText);
@@ -135,6 +150,29 @@ export function apply(ctx) {
                   provider: 'mock',
                   model: 'mock-model-alt',
                   ...(targetMatch ? { worker_id: targetMatch[1] } : {}),
+                }),
+              },
+            };
+            yield usage(32);
+            yield { type: 'finish', reason: { kind: 'tool-calls' } };
+            return;
+          }
+
+          if (
+            lastToolText.includes('now uses mock/mock-model-alt') &&
+            !this.doneFlags.has('model_set_self_done')
+          ) {
+            this.doneFlags.add('model_set_self_done');
+            yield {
+              type: 'block-end',
+              index: 0,
+              block: {
+                type: 'tool-call',
+                id: `stub-model-set-self-${this.calls.length}`,
+                name: 'model_set',
+                arguments: JSON.stringify({
+                  provider: 'mock',
+                  model: 'mock-model-alt',
                 }),
               },
             };
@@ -204,33 +242,61 @@ export function apply(ctx) {
           return;
         }
 
-        // A1. 收到 Worker 上报的 <task_session_message ... taskid="..."> -> 调用 lark_notify 发 Card 2.0
-        const taskReportMatch = /<task_session_message[^>]*\btaskid="([^"]+)"/i.exec(
-          latestUserText,
-        );
-        if (taskReportMatch) {
-          const workerId = taskReportMatch[1];
-          const isAskGuardReport =
-            allText.includes('ASK_GUARD_CASE') && !allText.includes('AskGuard 拦截闭环通过');
-          yield {
-            type: 'block-end',
-            index: 0,
-            block: {
-              type: 'tool-call',
-              id: `stub-notify-${this.calls.length}`,
-              name: 'lark_notify',
-              arguments: JSON.stringify({
-                worker_id: workerId,
-                from_worker: true,
-                title: isAskGuardReport ? 'AskGuard 拦截闭环通过' : '真宿主结算单核对完成',
-                status: 'done',
-                text: isAskGuardReport
-                  ? 'Worker 尝试调用 ask_user_question 已被 AskGuard 成功拦截，并改用 send_report 上报。'
-                  : '已完成项目结算单核对，金额一致，可直接按建议措辞回复对方。',
-              }),
-            },
-          };
-          yield usage(48);
+        // A1. 收到 Worker 上报的 <task_session_message ... taskid="..."> -> 调用 lark_notify 发 Card 2.0（支持并发多条）
+        const taskReports = [
+          ...latestUserText.matchAll(
+            /<task_session_message([^>]*)\btaskid="([^"]+)"([^>]*)>([\s\S]*?)<\/task_session_message>/gi,
+          ),
+        ];
+        if (taskReports.length > 0) {
+          for (let idx = 0; idx < taskReports.length; idx += 1) {
+            const attrs = `${taskReports[idx][1] ?? ''} ${taskReports[idx][3] ?? ''}`;
+            const workerId = taskReports[idx][2];
+            const body = taskReports[idx][4] ?? '';
+            let title = '真宿主结算单核对完成';
+            let text = '已完成项目结算单核对，金额一致，可直接按建议措辞回复对方。';
+            if (attrs.includes('origin="turn_end"') || body.includes('FALLBACK_PLAIN_RESULT')) {
+              title = 'TurnEnd 兜底上报通知';
+              text =
+                'FALLBACK_PLAIN_RESULT: Worker 未调用 send_report，已通过 turn/end 自动兜底上报。';
+            } else if (
+              this.workerRoles.get(workerId) === 'alpha' ||
+              body.includes('ALPHA_REPORT_DONE')
+            ) {
+              title = '并发任务 Alpha 完成';
+              text = 'ALPHA_REPORT_DONE: 并发 Worker Alpha 已独立完成，零串台。';
+            } else if (
+              this.workerRoles.get(workerId) === 'beta' ||
+              body.includes('BETA_REPORT_DONE')
+            ) {
+              title = '并发任务 Beta 完成';
+              text = 'BETA_REPORT_DONE: 并发 Worker Beta 已独立完成，零串台。';
+            } else if (
+              allText.includes('ASK_GUARD_CASE') &&
+              !allText.includes('AskGuard 拦截闭环通过')
+            ) {
+              title = 'AskGuard 拦截闭环通过';
+              text =
+                'Worker 尝试调用 ask_user_question 已被 AskGuard 成功拦截，并改用 send_report 上报。';
+            }
+            yield {
+              type: 'block-end',
+              index: idx,
+              block: {
+                type: 'tool-call',
+                id: `stub-notify-${this.calls.length}-${idx}`,
+                name: 'lark_notify',
+                arguments: JSON.stringify({
+                  worker_id: workerId,
+                  from_worker: true,
+                  title,
+                  status: 'done',
+                  text,
+                }),
+              },
+            };
+          }
+          yield usage(48 * taskReports.length);
           yield { type: 'finish', reason: { kind: 'tool-calls' } };
           return;
         }
@@ -402,6 +468,105 @@ export function apply(ctx) {
           return;
         }
 
+        // A8b. Top 1：Worker 忘调 send_report 时的 turn/end 兜底上报剧本
+        if (latestUserText.includes('FALLBACK_REPORT_CASE')) {
+          const msgIdMatch = /message_id="([^"]+)"/.exec(latestUserText);
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `stub-create-fallback-${this.calls.length}`,
+              name: 'worker_create',
+              arguments: JSON.stringify({
+                workspace_id: 'ws-demo-app',
+                title: '兜底上报验证任务',
+                prompt: 'FALLBACK_PLAIN_WORKER 请仅输出纯文本排查结论，不要调用 send_report',
+                message_id: msgIdMatch ? msgIdMatch[1] : 'om_golden_fallback_1',
+              }),
+            },
+          };
+          yield usage(40);
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          return;
+        }
+
+        // A8c. Top 2：多 Worker 并发创建与跨 Topic 零串台剧本（支持合批或分批同时到达）
+        const needAlpha =
+          latestUserText.includes('CONCURRENT_ALPHA_CASE') && !this.doneFlags.has('conc_alpha');
+        const needBeta =
+          latestUserText.includes('CONCURRENT_BETA_CASE') && !this.doneFlags.has('conc_beta');
+        if (needAlpha || needBeta) {
+          let idx = 0;
+          if (needAlpha) {
+            this.doneFlags.add('conc_alpha');
+            yield {
+              type: 'block-end',
+              index: idx++,
+              block: {
+                type: 'tool-call',
+                id: `stub-create-alpha-${this.calls.length}`,
+                name: 'worker_create',
+                arguments: JSON.stringify({
+                  workspace_id: 'ws-demo-app',
+                  title: '并发任务Alpha',
+                  prompt: 'CONCURRENT_WORKER_ALPHA 请并行执行并调用 send_report 上报',
+                  message_id: 'om_golden_conc_alpha_1',
+                }),
+              },
+            };
+          }
+          if (needBeta) {
+            this.doneFlags.add('conc_beta');
+            yield {
+              type: 'block-end',
+              index: idx++,
+              block: {
+                type: 'tool-call',
+                id: `stub-create-beta-${this.calls.length}`,
+                name: 'worker_create',
+                arguments: JSON.stringify({
+                  workspace_id: 'ws-demo-app',
+                  title: '并发任务Beta',
+                  prompt: 'CONCURRENT_WORKER_BETA 请并行执行并调用 send_report 上报',
+                  message_id: 'om_golden_conc_beta_1',
+                }),
+              },
+            };
+          }
+          yield usage(40 * idx);
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          return;
+        }
+
+        // A8d. Top 3：图文 post + 引用历史卡片反查 + 含空格 Windows 路径本地图片/文件附件发送
+        const attMatch = /ATTACHMENT_QUOTE_CASE:([^|\r\n\\"]+?)\\?\|([^\r\n\\"]+?)(?:\\n|"|$)/.exec(
+          latestUserText,
+        );
+        if (attMatch) {
+          const pngPath = attMatch[1].replace(/\\\\/g, '\\').trim();
+          const txtPath = attMatch[2].replace(/\\\\/g, '\\').trim();
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `stub-att-notify-${this.calls.length}`,
+              name: 'lark_notify',
+              arguments: JSON.stringify({
+                title: '附件与引用验证回执',
+                status: 'done',
+                text: '已收到图文 post 消息并反查历史卡片引用，随附 2 个含空格路径本地附件。',
+                attachments: [pngPath, txtPath],
+                reply_to: 'om_golden_att_quote_1',
+              }),
+            },
+          };
+          yield usage(44);
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          return;
+        }
+
         // A9. 强杀重启测试暗号 -> 创建挂起中的 Worker-Crash
         if (latestUserText.includes('CRASH_WORKER_CASE')) {
           const msgIdMatch = /message_id="([^"]+)"/.exec(latestUserText);
@@ -482,6 +647,61 @@ export function apply(ctx) {
           yield { type: 'block-end', index: 0, block: { type: 'text', text } };
           yield usage(16);
           yield { type: 'finish', reason: { kind: 'stop' } };
+          return;
+        }
+
+        // B1b. Top 1：故意不调用 send_report，直接输出纯文本结束，验证 turn/end 自动兜底上报
+        if (allText.includes('FALLBACK_PLAIN_WORKER')) {
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'text',
+              text: 'FALLBACK_PLAIN_RESULT: 已完成排查，共定位 3 处异常（未主动调 send_report，交由 turn/end 兜底上报）。',
+            },
+          };
+          yield usage(28);
+          yield { type: 'finish', reason: { kind: 'stop' } };
+          return;
+        }
+
+        // B1c. Top 2：并发 Worker Alpha / Beta 各自独立调用 send_report
+        if (allText.includes('CONCURRENT_WORKER_ALPHA')) {
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `stub-report-alpha-${this.calls.length}`,
+              name: 'send_report',
+              arguments: JSON.stringify({
+                kind: 'progress',
+                desc: 'ALPHA_REPORT_DONE',
+                text: 'ALPHA_REPORT_DONE: 并发任务 Alpha 独立完成。',
+              }),
+            },
+          };
+          yield usage(32);
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          return;
+        }
+        if (allText.includes('CONCURRENT_WORKER_BETA')) {
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `stub-report-beta-${this.calls.length}`,
+              name: 'send_report',
+              arguments: JSON.stringify({
+                kind: 'progress',
+                desc: 'BETA_REPORT_DONE',
+                text: 'BETA_REPORT_DONE: 并发任务 Beta 独立完成。',
+              }),
+            },
+          };
+          yield usage(32);
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
           return;
         }
 

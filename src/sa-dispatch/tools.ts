@@ -441,7 +441,15 @@ export function buildModelSetTool(deps: {
       } catch (error) {
         throw new Error(`Invalid model selection: ${messageOf(error)}`);
       }
-      const agent = await resolveWorkerAgent(sessionController, sessionId, exec.signal);
+      // 省略 worker_id 时直接操作当前执行上下文的 exec.agent，避免在工具执行期间重入 sessionController.resolveAgent(self) 造成死锁。
+      const selfAgent =
+        workerId === '' &&
+        exec.agent !== undefined &&
+        typeof (exec.agent as Partial<Agent>).model?.select === 'function'
+          ? (exec.agent as Agent)
+          : undefined;
+      const agent =
+        selfAgent ?? (await resolveWorkerAgent(sessionController, sessionId, exec.signal));
       const previous = agent.model.current();
       agent.model.select(selection);
       return {

@@ -449,6 +449,36 @@ describe('model_list 与 model_set', () => {
       tool(noLlm.tools, 'model_set').execute({ provider: 'p', model: 'm' }, noLlm.exec),
     ).rejects.toThrow('Model selection is unavailable');
   });
+
+  it('省略 worker_id 且 exec.agent 自带 model 时直接操作 exec.agent，不重入 sessionController.resolveAgent', async () => {
+    const resolveAgent = vi.fn(async () => {
+      throw new Error('must not re-enter resolveAgent for self session');
+    });
+    const selfSelect = vi.fn();
+    const selfCurrent = vi.fn(() => ({ provider: 'mock', model: 'mock-model' }));
+    const host = mount();
+    host.sessionController.resolveAgent = resolveAgent;
+    const selfExec = {
+      ...host.exec,
+      agent: {
+        session: { id: 'sess-dispatch' },
+        model: { current: selfCurrent, select: selfSelect },
+      },
+    } as never;
+
+    const res = await tool(host.tools, 'model_set').execute(
+      { provider: 'mock', model: 'mock-model-alt' },
+      selfExec,
+    );
+    expect(resolveAgent).not.toHaveBeenCalled();
+    expect(selfSelect).toHaveBeenCalledWith({ provider: 'mock', model: 'mock-model-alt' });
+    expect(res).toEqual({
+      sessionId: 'sess-dispatch',
+      provider: 'mock',
+      model: 'mock-model-alt',
+      previous: { provider: 'mock', model: 'mock-model' },
+    });
+  });
 });
 
 describe('SA_DISPATCH_PROMPT 全中文极简正交提示词', () => {

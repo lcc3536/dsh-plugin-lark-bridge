@@ -92,6 +92,7 @@
     "test:integration": "vitest run --project integration",
     "test:e2e:hermetic": "vitest run --project hermetic-e2e",
     "test:e2e:real-host": "node .dsh/skills/real-device-test/scripts/run-test.mjs",
+    "test:e2e:gui": "node .dsh/skills/real-device-test/scripts/run-gui-smoke.mjs",
     "test:e2e:scorecard": "node scripts/e2e-scorecard.mjs",
     "test:guard": "node scripts/check-e2e-guard.mjs",
     "test:coverage": "vitest run --project code --coverage",

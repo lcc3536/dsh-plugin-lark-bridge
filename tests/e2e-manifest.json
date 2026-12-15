@@ -51,6 +51,26 @@
       "id": "J-P0-10",
       "priority": "P0",
       "name": "运行中 Worker 管控闭环（worker_update 更新描述 + worker_stop 停止执行中任务）"
+    },
+    {
+      "id": "J-P0-11",
+      "priority": "P0",
+      "name": "Worker 未调用 send_report 结束轮次时的 turn/end 自动兜底上报（落盘报告 + 唤醒 Dispatch 发卡片）"
+    },
+    {
+      "id": "J-P0-12",
+      "priority": "P0",
+      "name": "多 Worker 并发执行 + 跨 Topic 零串台 + Windows 台账并发原子写一致性"
+    },
+    {
+      "id": "J-P0-13",
+      "priority": "P0",
+      "name": "图文 post 附件双向收发（含带空格 Windows 路径图片/文件）+ 引用历史 Card 2.0 反查还原"
+    },
+    {
+      "id": "J-P0-14",
+      "priority": "P0",
+      "name": "出站 Card 2.0 页脚遥测指标（模型/耗时/费用/上下文）真实一致性（无 NaN/undefined）"
     }
   ],
   "boundaries": [

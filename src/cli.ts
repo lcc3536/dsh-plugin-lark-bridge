@@ -66,12 +66,14 @@ function windowsToken(token: string): string {
   return `"${token.replace(/(\\+)$/, '$1$1')}"`;
 }
 
-/** 在 Windows 上解析 `@larksuite/cli` 原生 `lark-cli.exe` 路径，跳过 `.cmd` 与 `node.exe` 套娃。 */
+/** 解析 `lark-cli` 可执行路径：优先使用显式环境变量 `LARK_CLI_BIN`，Windows 下默认解析 `@larksuite/cli` 原生 `lark-cli.exe` 跳过 `.cmd` 套娃。 */
 export function resolveNativeLarkCli(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
   existsFn: (candidate: string) => boolean = existsSync,
 ): string | undefined {
+  const override = env['LARK_CLI_BIN']?.trim();
+  if (override !== undefined && override !== '') return override;
   if (platform !== 'win32') return undefined;
   const candidates: string[] = [];
   const appData = env['APPDATA'];
@@ -131,10 +133,17 @@ export function createCliProcess(
   platform: NodeJS.Platform = process.platform,
   spawnFn: typeof spawn = spawn,
 ): ReturnType<typeof spawn> {
+  const envOverride = process.env['LARK_CLI_BIN']?.trim();
+  const effectiveFile =
+    command.file === 'lark-cli'
+      ? envOverride !== undefined && envOverride !== ''
+        ? envOverride
+        : platform === 'win32'
+          ? (getCachedNativeLarkCli() ?? command.file)
+          : command.file
+      : command.file;
   const effectiveCommand =
-    platform === 'win32' && command.file === 'lark-cli'
-      ? { file: getCachedNativeLarkCli() ?? command.file, args: command.args }
-      : command;
+    effectiveFile === command.file ? command : { file: effectiveFile, args: command.args };
   const spec = createSpawnSpec(effectiveCommand, args, platform);
   try {
     return spec.shell

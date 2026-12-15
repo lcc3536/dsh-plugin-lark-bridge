@@ -1,7 +1,13 @@
 // CLI 进程构造测试：跨平台命令形状、安全参数与同步启动异常。
 import { describe, expect, it, vi } from 'vitest';
 
-import { type CliCommand, CliError, createCliProcess, createSpawnSpec } from '../../src/cli.ts';
+import {
+  type CliCommand,
+  CliError,
+  createCliProcess,
+  createSpawnSpec,
+  resolveNativeLarkCli,
+} from '../../src/cli.ts';
 
 const LOCAL_COMMAND: CliCommand = { file: 'lark-cli', args: [] };
 
@@ -96,6 +102,35 @@ describe('createCliProcess', () => {
       expect(error).toBeInstanceOf(CliError);
       expect((error as CliError).code).toBe('spawn-failed');
       expect((error as CliError).message).toContain('EINVAL');
+    }
+  });
+
+  it('resolveNativeLarkCli 与 createCliProcess 优先尊重显式环境变量 LARK_CLI_BIN', () => {
+    expect(
+      resolveNativeLarkCli(
+        'win32',
+        {
+          LARK_CLI_BIN: ' C:\\custom\\lark-shim.exe ',
+          APPDATA: 'C:\\Users\\demo\\AppData\\Roaming',
+        },
+        () => true,
+      ),
+    ).toBe('C:\\custom\\lark-shim.exe');
+    expect(
+      resolveNativeLarkCli('linux', { LARK_CLI_BIN: '/opt/custom/lark-cli' }, () => false),
+    ).toBe('/opt/custom/lark-cli');
+
+    const prev = process.env['LARK_CLI_BIN'];
+    process.env['LARK_CLI_BIN'] = 'C:\\custom\\lark-shim.exe';
+    try {
+      const spawn = vi.fn(() => ({}) as never);
+      createCliProcess(LOCAL_COMMAND, ['--version'], {}, 'win32', spawn as never);
+      expect(spawn).toHaveBeenCalledWith('C:\\custom\\lark-shim.exe', ['--version'], {
+        shell: false,
+      });
+    } finally {
+      if (prev === undefined) delete process.env['LARK_CLI_BIN'];
+      else process.env['LARK_CLI_BIN'] = prev;
     }
   });
 });

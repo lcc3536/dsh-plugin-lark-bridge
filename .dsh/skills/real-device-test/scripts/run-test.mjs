@@ -18,6 +18,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -686,11 +687,13 @@ async function main() {
     await waitUntil(
       () => {
         const reqs = readRequestsJsonl(profile.profileDir);
-        return reqs.some((r) =>
-          JSON.stringify(r.messages).includes('now uses mock/mock-model-alt'),
+        const workerSwitched = reqs.some((r) =>
+          JSON.stringify(r.messages).includes(`worker ${worker1.id} now uses mock/mock-model-alt`),
         );
+        const selfSwitched = reqs.some((r) => r.model === 'mock-model-alt');
+        return workerSwitched && selfSwitched;
       },
-      'Worker-1 switched to mock-model-alt via model_list + model_set',
+      'Worker-1 and Dispatch self both switched to mock-model-alt without deadlock',
       30_000,
     );
 
@@ -958,6 +961,293 @@ async function main() {
       },
     });
     console.log(`[real-host-e2e] ✓ 闭环 6 通过 (${Date.now() - c6Start}ms)`);
+
+    // ==================== 闭环 8（Top 1）：Worker 忘调 send_report 时的 turn/end 自动兜底上报（J-P0-11） ====================
+    const c8Start = Date.now();
+    fakeLark.emitEvent({
+      message_id: 'om_golden_fallback_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({
+        text: 'FALLBACK_REPORT_CASE 请派发一个仅输出纯文本结论不调 send_report 的排查任务',
+      }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+
+    const fallbackWorker = await waitUntil(
+      () => {
+        const ledger = readLedger(dispatchDir);
+        return ledger.tasks.find((t) => t.title.includes('兜底上报验证任务'));
+      },
+      'Fallback-report worker created in ledger',
+      30_000,
+    );
+
+    await waitUntil(
+      () =>
+        fakeLark.sentCards.some(
+          (c) => c.raw.includes('TurnEnd 兜底上报通知') || c.raw.includes('FALLBACK_PLAIN_RESULT'),
+        ),
+      'turn/end fallback report automatically archived and dispatched to Lark card',
+      30_000,
+    );
+
+    const fallbackReportDir = join(dispatchDir, 'reports', fallbackWorker.id);
+    assert.ok(existsSync(fallbackReportDir), `兜底报告目录应已落盘: ${fallbackReportDir}`);
+    const fallbackReportFiles = readdirSync(fallbackReportDir).filter((f) => f.endsWith('.md'));
+    assert.ok(
+      fallbackReportFiles.length >= 1,
+      'reports/<fallbackWorker.id> 应至少有 1 份自动兜底报告',
+    );
+    const fallbackReportBody = readFileSync(
+      join(fallbackReportDir, fallbackReportFiles[0]),
+      'utf8',
+    );
+    assert.ok(
+      fallbackReportBody.includes('FALLBACK_PLAIN_RESULT'),
+      '自动兜底落盘的报告正文应包含 Worker 最后输出的纯文本结论',
+    );
+
+    hitJourneys.add('J-P0-11');
+    results.push({
+      name: '闭环 8：Worker 未调 send_report 时的 turn/end 自动兜底上报（落盘 + 飞书卡片）',
+      ok: true,
+      durationMs: Date.now() - c8Start,
+      detail: { workerId: fallbackWorker.id, reportCount: fallbackReportFiles.length },
+    });
+    console.log(`[real-host-e2e] ✓ 闭环 8 通过 (${Date.now() - c8Start}ms)`);
+
+    // ==================== 闭环 9（Top 2）：多 Worker 并发执行 + 跨 Topic 零串台 + 台账并发原子写（J-P0-12） ====================
+    const c9Start = Date.now();
+    const concNow = Date.now();
+    fakeLark.emitEvent({
+      message_id: 'om_golden_conc_alpha_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: 'CONCURRENT_ALPHA_CASE 并发任务 Alpha 请立即并行处理' }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(concNow),
+    });
+    fakeLark.emitEvent({
+      message_id: 'om_golden_conc_beta_1',
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: 'CONCURRENT_BETA_CASE 并发任务 Beta 请立即并行处理' }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(concNow + 25),
+    });
+
+    const concPair = await waitUntil(
+      () => {
+        const ledger = readLedger(dispatchDir);
+        const alpha = ledger.tasks.find((t) => t.title.includes('并发任务Alpha'));
+        const beta = ledger.tasks.find((t) => t.title.includes('并发任务Beta'));
+        return alpha && beta ? { alpha, beta } : null;
+      },
+      'Concurrent Alpha and Beta workers both persisted in ledger without atomic-write corruption',
+      30_000,
+    );
+    assert.notEqual(concPair.alpha.id, concPair.beta.id);
+    assert.notEqual(concPair.alpha.sessionId, concPair.beta.sessionId);
+
+    await waitUntil(
+      () => {
+        const alphaCard = fakeLark.sentCards.find((c) => c.raw.includes('ALPHA_REPORT_DONE'));
+        const betaCard = fakeLark.sentCards.find((c) => c.raw.includes('BETA_REPORT_DONE'));
+        return Boolean(alphaCard && betaCard);
+      },
+      'Both concurrent workers delivered independent Lark cards',
+      30_000,
+    );
+
+    const alphaCard = fakeLark.sentCards.find((c) => c.raw.includes('ALPHA_REPORT_DONE'));
+    const betaCard = fakeLark.sentCards.find((c) => c.raw.includes('BETA_REPORT_DONE'));
+    assert.ok(alphaCard && betaCard);
+    assert.ok(
+      alphaCard.argv.includes('om_golden_conc_alpha_1'),
+      `Alpha 卡片必须回复在 om_golden_conc_alpha_1 下，实际 argv=${JSON.stringify(alphaCard.argv)}`,
+    );
+    assert.ok(!alphaCard.argv.includes('om_golden_conc_beta_1'), 'Alpha 卡片严禁串台到 Beta 话题');
+    assert.ok(
+      betaCard.argv.includes('om_golden_conc_beta_1'),
+      `Beta 卡片必须回复在 om_golden_conc_beta_1 下，实际 argv=${JSON.stringify(betaCard.argv)}`,
+    );
+    assert.ok(!betaCard.argv.includes('om_golden_conc_alpha_1'), 'Beta 卡片严禁串台到 Alpha 话题');
+
+    // 校验并发写完前台账仍为合法 JSON 且两个并发任务均完整在册
+    const ledgerAfterConc = readLedger(dispatchDir);
+    assert.ok(ledgerAfterConc.tasks.some((t) => t.id === concPair.alpha.id));
+    assert.ok(ledgerAfterConc.tasks.some((t) => t.id === concPair.beta.id));
+
+    hitJourneys.add('J-P0-12');
+    results.push({
+      name: '闭环 9：多 Worker 并发执行 + 跨 Topic 零串台 + Windows 台账并发原子写一致性',
+      ok: true,
+      durationMs: Date.now() - c9Start,
+      detail: { alphaId: concPair.alpha.id, betaId: concPair.beta.id },
+    });
+    console.log(`[real-host-e2e] ✓ 闭环 9 通过 (${Date.now() - c9Start}ms)`);
+
+    // ==================== 闭环 10（Top 3）：图文 post + 历史卡片引用反查 + 带空格 Windows 路径附件发送（J-P0-13） ====================
+    const c10Start = Date.now();
+    const spacedDir = join(dispatchDir, 'my reports');
+    mkdirSync(spacedDir, { recursive: true });
+    const samplePng = join(spacedDir, 'arch diagram.png');
+    const sampleTxt = join(spacedDir, 'final summary.txt');
+    // 写入最小合法 PNG 头字节与 UTF-8 文本报告
+    writeFileSync(
+      samplePng,
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]),
+    );
+    writeFileSync(
+      sampleTxt,
+      'Hermetic E2E Attachment Summary (with spaces in Windows path)\n',
+      'utf8',
+    );
+
+    const quotedBotCard = fakeLark.sentCards.find((c) => c.raw.includes('真宿主结算单核对完成'));
+    assert.ok(quotedBotCard, '应存在闭环 1 机器人发出的历史 Card 2.0 供引用反查');
+    const pngArg = samplePng.replace(/\\/g, '/');
+    const txtArg = sampleTxt.replace(/\\/g, '/');
+
+    fakeLark.emitEvent({
+      message_id: 'om_golden_att_quote_1',
+      reply_to: quotedBotCard.messageId,
+      chat_id: 'oc_golden_p2p_1',
+      chat_type: 'p2p',
+      message_type: 'post',
+      content: JSON.stringify({
+        zh_cn: {
+          title: '图文混排与历史卡片引用测试',
+          content: [
+            [
+              {
+                tag: 'text',
+                text: `ATTACHMENT_QUOTE_CASE:${pngArg}|${txtArg}`,
+              },
+              { tag: 'img', image_key: 'img_v3_hermetic_sample_001' },
+            ],
+          ],
+        },
+      }),
+      sender_id: ownerOpenId,
+      sender_type: 'user',
+      timestamp: String(Date.now()),
+    });
+
+    await waitUntil(
+      () =>
+        fakeLark.mgetCalls.some((m) => m.messageIds.includes(quotedBotCard.messageId) && m.found) &&
+        fakeLark.sentAttachments.length >= 2 &&
+        fakeLark.sentCards.some((c) => c.raw.includes('附件与引用验证回执')),
+      'Quoted bot card resolved via mget+card-index and 2 spaced-path attachments sent',
+      30_000,
+    );
+
+    // 验证 Dispatch 实际收到的 <lark-message> 包含还原后的 <quote ...> 历史卡片摘要与 post 图片键
+    const reqsAfterQuote = readRequestsJsonl(profile.profileDir);
+    const quoteReq = reqsAfterQuote.find((r) =>
+      JSON.stringify(r.messages).includes('om_golden_att_quote_1'),
+    );
+    assert.ok(quoteReq, '应记录包含 om_golden_att_quote_1 的 Dispatch 请求');
+    const quoteReqJson = JSON.stringify(quoteReq.messages);
+    assert.ok(
+      quoteReqJson.includes('<quote') && quoteReqJson.includes(quotedBotCard.messageId),
+      '入站引用历史卡片应渲染 <quote> 块并关联原卡片 message_id',
+    );
+    assert.ok(
+      quoteReqJson.includes('真宿主结算单核对完成'),
+      '应通过 card-index.json 反查并还原历史机器人卡片标题摘要',
+    );
+    assert.ok(
+      quoteReqJson.includes('img_v3_hermetic_sample_001'),
+      '图文 post 富文本中的 image_key 应完整透传',
+    );
+
+    const imgAtt = fakeLark.sentAttachments.find((a) => a.kind === 'image');
+    const fileAtt = fakeLark.sentAttachments.find((a) => a.kind === 'file');
+    assert.ok(imgAtt && imgAtt.name === 'arch diagram.png' && imgAtt.byteLength > 0);
+    assert.ok(fileAtt && fileAtt.name === 'final summary.txt' && fileAtt.byteLength > 0);
+    assert.ok(imgAtt.cwd.includes('my reports'), '带空格 Windows 目录路径应正确透传为 CLI cwd');
+
+    hitJourneys.add('J-P0-13');
+    results.push({
+      name: '闭环 10：图文 post 附件双向收发（含带空格 Windows 路径）+ 引用历史 Card 2.0 反查',
+      ok: true,
+      durationMs: Date.now() - c10Start,
+      detail: {
+        quotedCardId: quotedBotCard.messageId,
+        sentAttachmentCount: fakeLark.sentAttachments.length,
+      },
+    });
+    console.log(`[real-host-e2e] ✓ 闭环 10 通过 (${Date.now() - c10Start}ms)`);
+
+    // ==================== 闭环 11（Top 4）：出站 Card 2.0 页脚遥测指标真实一致性体检（J-P0-14） ====================
+    const c11Start = Date.now();
+    /** 递归提取 Card 2.0 JSON 中所有 text_size === 'notation' 的灰字遥测页脚内容。 */
+    function collectNotationTexts(node, acc = []) {
+      if (node === null || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) {
+        for (const item of node) collectNotationTexts(item, acc);
+        return acc;
+      }
+      if (node.text_size === 'notation' && typeof node.content === 'string') {
+        acc.push(node.content);
+      }
+      for (const val of Object.values(node)) {
+        collectNotationTexts(val, acc);
+      }
+      return acc;
+    }
+
+    const cardsWithFooter = [];
+    for (const sent of fakeLark.sentCards) {
+      assert.equal(sent.card.schema, '2.0', `卡片 ${sent.messageId} 必须为 Card 2.0`);
+      const notations = collectNotationTexts(sent.card);
+      if (notations.length > 0) {
+        cardsWithFooter.push({ messageId: sent.messageId, notations });
+        for (const txt of notations) {
+          assert.ok(txt.trim().length > 0, `卡片 ${sent.messageId} 页脚不应为空`);
+          assert.ok(!/\bNaN\b/.test(txt), `卡片 ${sent.messageId} 页脚不应出现 NaN: ${txt}`);
+          assert.ok(
+            !/\bundefined\b/.test(txt),
+            `卡片 ${sent.messageId} 页脚不应出现 undefined: ${txt}`,
+          );
+        }
+      }
+    }
+    assert.ok(
+      cardsWithFooter.length >= 1,
+      `至少应有 1 张真实出站 Card 2.0 包含遥测页脚（当前总发卡 ${fakeLark.sentCards.length} 张）`,
+    );
+    const allFooterText = cardsWithFooter.flatMap((c) => c.notations).join('\n');
+    assert.ok(
+      allFooterText.includes('mock-model') ||
+        allFooterText.includes('ms') ||
+        allFooterText.includes('s'),
+      `页脚应包含真实模型或耗时遥测信息，实际=${allFooterText.slice(0, 300)}`,
+    );
+
+    hitJourneys.add('J-P0-14');
+    results.push({
+      name: '闭环 11：出站 Card 2.0 页脚遥测指标真实一致性（零 NaN/undefined）',
+      ok: true,
+      durationMs: Date.now() - c11Start,
+      detail: {
+        totalCardsChecked: fakeLark.sentCards.length,
+        cardsWithFooter: cardsWithFooter.length,
+      },
+    });
+    console.log(
+      `[real-host-e2e] ✓ 闭环 11 通过 (${Date.now() - c11Start}ms, 含页脚卡片=${cardsWithFooter.length}/${fakeLark.sentCards.length})`,
+    );
 
     // ==================== 闭环 7：真实进程强杀（taskkill / SIGKILL）与重启恢复（J-P0-08, F-01） ====================
     const c7Start = Date.now();

@@ -25,6 +25,7 @@ export async function startFakeLarkServer(options) {
   mkdirSync(logDir, { recursive: true });
 
   const cardsLog = join(logDir, 'outbound-cards.jsonl');
+  const attachmentsLog = join(logDir, 'outbound-attachments.jsonl');
   const reactionsLog = join(logDir, 'reactions.jsonl');
   const eventsLog = join(logDir, 'inbound-events.jsonl');
 
@@ -32,6 +33,10 @@ export async function startFakeLarkServer(options) {
   const streamClients = new Set();
   /** @type {Array<{ messageId: string; argv: string[]; raw: string; byteLength: number; card: Record<string, unknown>; at: number }>} */
   const sentCards = [];
+  /** @type {Array<{ messageId: string; kind: 'image' | 'file'; name: string; cwd: string; byteLength: number; argv: string[]; at: number }>} */
+  const sentAttachments = [];
+  /** @type {Array<{ messageIds: string; found: boolean; at: number }>} */
+  const mgetCalls = [];
   /** @type {Array<{ op: 'add' | 'delete'; messageId: string; emoji?: string; reactionId?: string; at: number }>} */
   const reactions = [];
   /** @type {Array<Record<string, unknown>>} */
@@ -43,6 +48,7 @@ export async function startFakeLarkServer(options) {
   const pendingSendCardErrors = [];
 
   let cardSeq = 0;
+  let attachmentSeq = 0;
   let reactionSeq = 0;
   let streamConnectCount = 0;
   let streamDropCount = 0;
@@ -155,6 +161,53 @@ export async function startFakeLarkServer(options) {
       return;
     }
 
+    // 3b. 飞书附件发送（图片 / 文件，校验本地文件真实存在且非空）
+    if (req.method === 'POST' && url.pathname === '/im/send-attachment') {
+      const payload = JSON.parse(await readBody(req));
+      attachmentSeq += 1;
+      const messageId = `om_fake_lark_att_${attachmentSeq}`;
+      const record = {
+        messageId,
+        kind: payload.kind === 'image' ? 'image' : 'file',
+        name: typeof payload.name === 'string' ? payload.name : '',
+        cwd: typeof payload.cwd === 'string' ? payload.cwd : '',
+        byteLength: Number(payload.byteLength ?? 0),
+        argv: Array.isArray(payload.argv) ? payload.argv : [],
+        at: Date.now(),
+      };
+      sentAttachments.push(record);
+      appendFileSync(attachmentsLog, `${JSON.stringify(record)}\n`, 'utf8');
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ message_id: messageId }));
+      return;
+    }
+
+    // 3c. 引用消息反查（im +messages-mget，支持查历史机器人 Card 2.0）
+    if (req.method === 'GET' && url.pathname === '/im/messages-mget') {
+      const idsRaw = url.searchParams.get('message_ids') ?? '';
+      const ids = idsRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const foundMessages = [];
+      for (const id of ids) {
+        const card = sentCards.find((c) => c.messageId === id);
+        if (card) {
+          foundMessages.push({
+            message_id: card.messageId,
+            msg_type: 'interactive',
+            sender: { sender_type: 'app' },
+            create_time: String(card.at),
+            content: card.raw,
+          });
+        }
+      }
+      mgetCalls.push({ messageIds: idsRaw, found: foundMessages.length > 0, at: Date.now() });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ messages: foundMessages }));
+      return;
+    }
+
     // 4. 表情增删
     if (req.method === 'POST' && url.pathname === '/im/reactions') {
       const payload = JSON.parse(await readBody(req));
@@ -217,6 +270,8 @@ export async function startFakeLarkServer(options) {
   return {
     baseUrl,
     sentCards,
+    sentAttachments,
+    mgetCalls,
     reactions,
     emittedEvents,
     injectedFailuresTriggered,

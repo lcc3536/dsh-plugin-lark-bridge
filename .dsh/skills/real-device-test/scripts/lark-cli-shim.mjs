@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // 隔离 lark-cli 垫片：仅在测试子进程临时 PATH 生效，将所有 CLI 命令转发到本机 Fake Lark Server。
 // 绝不影响系统全局 lark-cli 或本机生产服务。
+import { statSync } from 'node:fs';
 import http from 'node:http';
+import { join } from 'node:path';
 
 const baseUrl = process.env.RDT_FAKE_LARK_URL;
 if (!baseUrl) {
@@ -64,8 +66,21 @@ async function main() {
     return;
   }
 
-  // 4. 表情增删
-  if (argv.some((a) => a.includes('reactions'))) {
+  // 4. 引用原消息查询（im +messages-mget，必须在 reactions 判断之前，避免被 --no-reactions 误命中）
+  if (argv.some((a) => a.includes('messages-mget'))) {
+    const ids = argValue('--message-ids');
+    const resp = await fetch(`${baseUrl}/im/messages-mget?message_ids=${encodeURIComponent(ids)}`);
+    const text = await resp.text();
+    if (!resp.ok) {
+      process.stderr.write(`${text}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(text);
+    return;
+  }
+
+  // 5. 表情增删
+  if (argv.some((a) => a.includes('reactions') && a !== '--no-reactions')) {
     const op = argv.some((a) => a.includes('delete')) ? 'delete' : 'add';
     const resp = await fetch(`${baseUrl}/im/reactions`, {
       method: 'POST',
@@ -80,11 +95,33 @@ async function main() {
     return;
   }
 
-  // 5. 发送交互卡片（Card 2.0）
+  // 6. 发送图片/文件附件（--image / --file）与交互卡片（Card 2.0）
   if (
     argv.includes('interactive') ||
     argv.some((a) => a.includes('messages-reply') || a.includes('messages-send'))
   ) {
+    const imageName = argValue('--image');
+    const fileName = argValue('--file');
+    if (imageName || fileName) {
+      const kind = imageName ? 'image' : 'file';
+      const name = imageName || fileName;
+      const cwd = process.cwd();
+      const fullPath = join(cwd, name);
+      const st = statSync(fullPath);
+      const resp = await fetch(`${baseUrl}/im/send-attachment`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ argv, kind, name, cwd, byteLength: st.size }),
+      });
+      const text = await resp.text();
+      if (!resp.ok) {
+        process.stderr.write(`${text}\n`);
+        process.exit(1);
+      }
+      process.stdout.write(text);
+      return;
+    }
+
     const input = await readStdin();
     const resp = await fetch(`${baseUrl}/im/send-card`, {
       method: 'POST',
@@ -100,7 +137,7 @@ async function main() {
     return;
   }
 
-  // 6. 其他命令默认返回空成功 JSON
+  // 7. 其他命令默认返回空成功 JSON
   process.stdout.write(JSON.stringify({ ok: true }));
 }
 
