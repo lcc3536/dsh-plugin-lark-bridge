@@ -9,9 +9,9 @@ import {
 } from '../../src/pricing.ts';
 
 describe('pricing', () => {
-  it('内置 69 个人民币静态快照（63 KURO + 6 DeepSeek 官方直连）、1 小时默认 TTL 与别名查找', () => {
+  it('内置 71 个人民币静态快照、1 小时默认 TTL 与别名查找', () => {
     expect(DEFAULT_PRICING_TTL_MS).toBe(60 * 60 * 1000);
-    expect(Object.keys(KURO_CHAT_PRICING_SNAPSHOT)).toHaveLength(69);
+    expect(Object.keys(KURO_CHAT_PRICING_SNAPSHOT)).toHaveLength(71);
     const catalog = new PricingCatalog();
 
     expect(catalog.lookup('deepseek-chat')).toEqual({
@@ -59,6 +59,48 @@ describe('pricing', () => {
     });
     expect(catalog.lookup('   ')).toBeUndefined();
     expect(catalog.lookup('nonexistent-model-xyz')).toBeUndefined();
+  });
+
+  it('校验 HY4 Flash 和 Astra 6.3 两档四项单价', () => {
+    const catalog = new PricingCatalog();
+    expect(catalog.lookup('hy4-flash')).toEqual({ input: 0.1, output: 0.4, cacheRead: 0.004 });
+    expect(catalog.lookup('gpt-6.3-astra')).toEqual({
+      input: 56,
+      output: 280,
+      cacheRead: 2.8,
+      cacheWrite: 70,
+      longThreshold: 272_000,
+      longInput: 112,
+      longOutput: 420,
+      longCacheRead: 5.6,
+      longCacheWrite: 140,
+    });
+    expect(catalog.lookup('kuro/ink-knot-6.3-astra')).toEqual({
+      input: 11.2,
+      output: 56,
+      cacheRead: 0.56,
+      cacheWrite: 14,
+      longThreshold: 272_000,
+      longInput: 22.4,
+      longOutput: 84,
+      longCacheRead: 1.12,
+      longCacheWrite: 28,
+    });
+  });
+
+  it.each([272_000, 272_001])('提示词总量 %i 时测试模型按正式价的 20% 计费', (total) => {
+    const catalog = new PricingCatalog();
+    const usage = {
+      inputTokens: total - 210_000,
+      cacheReadTokens: 200_000,
+      cacheWriteTokens: 10_000,
+      outputTokens: 1000,
+    };
+    const standard = catalog.computeStepCost('gpt-6.3-astra', usage);
+    const discounted = catalog.computeStepCost('ink-knot-6.3-astra', usage);
+    expect(standard?.longContext).toBe(total > 272_000);
+    expect(discounted?.longContext).toBe(total > 272_000);
+    expect(discounted?.costCny).toBeCloseTo((standard?.costCny ?? NaN) / 5, 10);
   });
 
   it('按 DSH 互斥分桶计算人民币费用与长上下文阶梯价', () => {

@@ -2,7 +2,7 @@
  * KURO AI Gateway 人民币（¥）模型单价表与实时拉取缓存。
  * - 启动时无锁后台异步拉取 `https://ai-gateway.kurogames.com/api/pricing`（TTL 1 小时，失败静默降级）；
  * - 读路径同步直读当前不可变快照引用，写路径由 `inFlight` 单飞去重并在拉取完成后整表原子替换引用；
- * - 内置全量 63 个 chat 模型与 25 个别名的静态快照作为离线兜底；
+ * - 内置聊天模型与别名的静态快照作为离线兜底；
  * - 严格支持 input / cacheRead / cacheWrite / output 分桶及长上下文阶梯价（`long_context_threshold`）。
  */
 
@@ -42,7 +42,7 @@ export interface StepCostResult {
   readonly longContext: boolean;
 }
 
-/** 63 个 chat 模型人民币单价静态快照（实查自 KURO AI Gateway，已含内部折扣）。 */
+/** 聊天模型人民币单价快照，含网关、测试模型和直连模型。 */
 export const KURO_CHAT_PRICING_SNAPSHOT: Readonly<Record<string, ModelPriceEntry>> = {
   'claude-haiku-4.5': { input: 7, output: 35, cacheRead: 0.7, cacheWrite: 8.75 },
   'claude-haiku-5.5': {
@@ -200,6 +200,29 @@ export const KURO_CHAT_PRICING_SNAPSHOT: Readonly<Record<string, ModelPriceEntry
     longCacheRead: 1.4,
     longCacheWrite: 35,
   },
+  'gpt-6.3-astra': {
+    input: 56,
+    output: 280,
+    cacheRead: 2.8,
+    cacheWrite: 70,
+    longThreshold: 272_000,
+    longInput: 112,
+    longOutput: 420,
+    longCacheRead: 5.6,
+    longCacheWrite: 140,
+  },
+  // 测试模型按正式模型的 20% 计费，长上下文门槛相同。
+  'ink-knot-6.3-astra': {
+    input: 11.2,
+    output: 56,
+    cacheRead: 0.56,
+    cacheWrite: 14,
+    longThreshold: 272_000,
+    longInput: 22.4,
+    longOutput: 84,
+    longCacheRead: 1.12,
+    longCacheWrite: 28,
+  },
   'gpt-6-astra': {
     input: 56,
     output: 280,
@@ -238,7 +261,7 @@ export const KURO_CHAT_PRICING_SNAPSHOT: Readonly<Record<string, ModelPriceEntry
   'grok-4.7': { input: 14, output: 42, cacheRead: 3.5 },
   hy3: { input: 1, output: 4, cacheRead: 0.25 },
   hy4: { input: 6, output: 18, cacheRead: 0.3 },
-  'hy4-flash': { input: 0.5, output: 2, cacheRead: 0.02 },
+  'hy4-flash': { input: 0.1, output: 0.4, cacheRead: 0.004 },
   'jev-1.13.0': { input: 0.294, output: 0 },
   'kimi-k3': { input: 14, output: 70, cacheRead: 1.4 },
   'kimi-k3.1-pro': { input: 13, output: 68, cacheRead: 1.3, cacheWrite: 13 },
