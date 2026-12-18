@@ -886,4 +886,294 @@ describe('Hermetic E2E：三行同进程全真装配完整业务闭环（零内�
       await host.dispose();
     }
   }, 20_000);
+
+  it('跨话题联动 worker_send 回执隔离（1 Worker = 1 Thread）：同话题续聊、跨话题传入来源 message_id 与归档唤醒均严格路由至目标 Worker 自身 Thread', async () => {
+    const golden = JSON.parse(readFileSync(GOLDEN_PATH, 'utf8')) as GoldenFixture;
+    const tempRoot = mkdtempSync(path.join(tmpdir(), 'lark-hermetic-cross-topic-'));
+    tempDirs.push(tempRoot);
+
+    prevDshHome = process.env['DSH_HOME'];
+    prevWebUrl = process.env['DSH_WEB_URL'];
+    process.env['DSH_HOME'] = path.join(tempRoot, 'dsh-home');
+
+    const dispatchWorkspaceRoot = path.join(tempRoot, 'ws-dispatch');
+    const projectWorkspaceRoot = path.join(tempRoot, 'ws-demo-app');
+    mkdirSync(dispatchWorkspaceRoot, { recursive: true });
+    mkdirSync(projectWorkspaceRoot, { recursive: true });
+
+    await ensureGitRepository(dispatchWorkspaceRoot);
+    await new NotesStore(dispatchWorkspaceRoot).setWorkspaceNote({
+      workspaceId: 'ws-demo-app',
+      summary: '跨话题隔离测试工作区',
+      keywords: ['画板', '后端'],
+    });
+
+    const fakeStreamStdout = new PassThrough();
+    const fakeStreamStderr = new PassThrough();
+    const fakeChild = Object.assign(new EventEmitter(), {
+      stdout: fakeStreamStdout,
+      stderr: fakeStreamStderr,
+      killed: false,
+      kill: vi.fn(() => {
+        fakeChild.killed = true;
+        return true;
+      }),
+    });
+
+    const sentCards: Array<{
+      argv: readonly string[];
+      raw: string;
+      card: Record<string, unknown>;
+    }> = [];
+    let sentSeq = 0;
+
+    const replyTargetOf = (argv: readonly string[]): string | undefined => {
+      const idx = argv.indexOf('--message-id');
+      return idx >= 0 ? argv[idx + 1] : undefined;
+    };
+
+    vi.spyOn(LarkCli.prototype, 'run').mockResolvedValue({
+      stdout: 'lark-cli 1.9.0',
+      stderr: '',
+      code: 0,
+    });
+    vi.spyOn(LarkCli.prototype, 'spawn').mockReturnValue(fakeChild as never);
+    vi.spyOn(LarkCli.prototype, 'json').mockImplementation(async (argv, opts) => {
+      if (argv[0] === 'auth') {
+        return {
+          appId: 'cli_hermetic_cross_topic',
+          identities: {
+            bot: { status: 'ready' },
+            user: { status: 'ready', openId: golden.ownerOpenId, userName: '测试用户' },
+          },
+        };
+      }
+      if (argv.includes('+messages-reactions-add') || argv.includes('reactions')) {
+        return { reaction_id: 'rx_ok' };
+      }
+      if (typeof opts?.input === 'string' && argv.includes('interactive')) {
+        sentSeq += 1;
+        sentCards.push({
+          argv,
+          raw: opts.input,
+          card: JSON.parse(opts.input) as Record<string, unknown>,
+        });
+        return { message_id: `om_cross_card_${sentSeq}` };
+      }
+      return { ok: true };
+    });
+
+    const host = await createThreeRowsHost({
+      dispatchWorkspaceRoot,
+      projectWorkspaceRoot,
+      projectWorkspaceId: 'ws-demo-app',
+    });
+    process.env['DSH_WEB_URL'] = host.webOrigin;
+
+    try {
+      applyBridge(host.ctx, { workspaceRoot: volatile(dispatchWorkspaceRoot) });
+      applySuperAgent(host.ctx);
+      applySaDispatch(host.ctx);
+
+      await waitUntil(async () => {
+        const resp = await fetch(`${host.webOrigin}/lark-bridge/status`, {
+          headers: { Origin: host.webOrigin },
+        });
+        if (!resp.ok) return false;
+        const body = (await resp.json()) as { ok?: boolean; data?: { ready?: boolean } };
+        return body.ok === true && body.data?.ready === true;
+      }, 'HTTP /lark-bridge/status ready');
+
+      // 注入首条用户消息以触发真实 Dispatch 会话创建
+      fakeStreamStdout.write(
+        `${JSON.stringify({
+          message_id: 'om_root_thread_A',
+          chat_type: 'p2p',
+          sender_id: golden.ownerOpenId,
+          sender_type: 'user',
+          message_type: 'text',
+          content: JSON.stringify({ text: '开启画板设计任务' }),
+          timestamp: String(Date.now() + 200),
+        })}\n`,
+      );
+
+      let dispatchSessionId = '';
+      await waitUntil(() => {
+        for (const [sid, agent] of host.agents.entries()) {
+          if (agent.steered.length > 0 || agent.followedUp.length > 0) {
+            dispatchSessionId = sid;
+            return true;
+          }
+        }
+        return false;
+      }, 'Dispatch session created');
+
+      // 1. 创建 Worker A（绑定 Thread A）与 Worker B（绑定 Thread B）
+      const workerA = (await host.invokeTool(
+        'worker_create',
+        {
+          workspace_id: 'ws-demo-app',
+          title: '画板设计',
+          prompt: '绘制系统架构画板',
+          message_id: 'om_root_thread_A',
+        },
+        dispatchSessionId,
+      )) as { workerId: string; sessionId: string };
+      await waitUntil(() => sentCards.length >= 1, 'Worker A create receipt sent');
+      expect(replyTargetOf(sentCards[0]!.argv)).toBe('om_root_thread_A');
+      expect(sentCards[0]!.argv).toContain('--reply-in-thread');
+
+      const workerB = (await host.invokeTool(
+        'worker_create',
+        {
+          workspace_id: 'ws-demo-app',
+          title: '后端修复',
+          prompt: '修复后端接口路由',
+          message_id: 'om_root_thread_B',
+        },
+        dispatchSessionId,
+      )) as { workerId: string; sessionId: string };
+      await waitUntil(() => sentCards.length >= 2, 'Worker B create receipt sent');
+      expect(replyTargetOf(sentCards[1]!.argv)).toBe('om_root_thread_B');
+      expect(sentCards[1]!.argv).toContain('--reply-in-thread');
+
+      // 2. 同话题正常 worker_send（Worker A 自身 Thread A，含补写 thread_id 与同话题 message_id）
+      const cardsBeforeSameTopic = sentCards.length;
+      await host.invokeTool(
+        'worker_send',
+        {
+          worker_id: workerA.workerId,
+          text: '画板补充一个缓存层节点',
+          message_id: 'om_msg_in_thread_A_same',
+          thread_id: 'omt_thread_A',
+        },
+        dispatchSessionId,
+      );
+      await waitUntil(
+        () => sentCards.length > cardsBeforeSameTopic,
+        'Same-topic worker_send receipt sent to Thread A',
+      );
+      const sameTopicCard = sentCards.at(-1)!;
+      expect(replyTargetOf(sameTopicCard.argv)).toBe('om_root_thread_A');
+      expect(sameTopicCard.argv).toContain('--reply-in-thread');
+      expect(sameTopicCard.raw).toContain('画板设计');
+      expect(sameTopicCard.raw).toContain('画板补充一个缓存层节点');
+
+      // 3. 核心回归：在 Thread A 内跨话题联动调用 worker_send(worker_B, ..., message_id: msg_in_thread_A)
+      const workerBAgent = host.agents.get(workerB.sessionId)!;
+      const workerBDeliveredBefore = workerBAgent.delivered.length;
+      const cardsBeforeCrossTopic = sentCards.length;
+      await host.invokeTool(
+        'worker_send',
+        {
+          worker_id: workerB.workerId,
+          text: '同步调整后端接口以配合画板方案',
+          message_id: 'om_msg_in_thread_A_cross',
+        },
+        dispatchSessionId,
+      );
+      await waitUntil(
+        () => sentCards.length > cardsBeforeCrossTopic,
+        'Cross-topic worker_send receipt sent to Thread B',
+      );
+      const crossTopicCards = sentCards.slice(cardsBeforeCrossTopic);
+      expect(crossTopicCards).toHaveLength(1);
+      expect(replyTargetOf(crossTopicCards[0]!.argv)).toBe('om_root_thread_B');
+      expect(crossTopicCards[0]!.argv).toContain('--reply-in-thread');
+      expect(crossTopicCards[0]!.argv).not.toContain('om_msg_in_thread_A_cross');
+      expect(crossTopicCards[0]!.argv).not.toContain('om_root_thread_A');
+      expect(crossTopicCards[0]!.raw).toContain('后端修复');
+      expect(crossTopicCards[0]!.raw).toContain('同步调整后端接口以配合画板方案');
+      // Worker B 会话真实收到投递消息
+      expect(workerBAgent.delivered.length).toBeGreaterThan(workerBDeliveredBefore);
+
+      // 4. 归档唤醒路径：归档 Worker B 后通过 worker_send（即使带跨话题 message_id）唤醒，回执仍严格投递到 Thread B
+      await host.invokeTool(
+        'worker_end',
+        { worker_id: workerB.workerId, reason: 'completed' },
+        dispatchSessionId,
+      );
+      expect(
+        (await readTaskState(dispatchWorkspaceRoot)).tasks.some((t) => t.id === workerB.workerId),
+      ).toBe(false);
+
+      const cardsBeforeWakeup = sentCards.length;
+      await host.invokeTool(
+        'worker_send',
+        {
+          worker_id: workerB.workerId,
+          text: '唤醒后端继续联调验收',
+          message_id: 'om_msg_in_thread_A_wakeup',
+          thread_id: 'omt_thread_B',
+        },
+        dispatchSessionId,
+      );
+      await waitUntil(
+        () => sentCards.length > cardsBeforeWakeup,
+        'Archived wakeup worker_send receipt sent to Thread B',
+      );
+      const wakeupCard = sentCards.at(-1)!;
+      expect(replyTargetOf(wakeupCard.argv)).toBe('om_root_thread_B');
+      expect(wakeupCard.argv).toContain('--reply-in-thread');
+      expect(wakeupCard.argv).not.toContain('om_msg_in_thread_A_wakeup');
+      expect(wakeupCard.raw).toContain('已恢复并转交 · 后端修复');
+      expect(
+        (await readTaskState(dispatchWorkspaceRoot)).tasks.some((t) => t.id === workerB.workerId),
+      ).toBe(true);
+
+      // 5. 全局隔离断言：Thread A 收到 0 条来自 Worker B 的派单回执
+      const workerBCardsInThreadA = sentCards.filter((entry) => {
+        const target = replyTargetOf(entry.argv);
+        const isThreadATarget =
+          target === 'om_root_thread_A' || (target?.startsWith('om_msg_in_thread_A') ?? false);
+        return isThreadATarget && entry.raw.includes('后端修复');
+      });
+      expect(workerBCardsInThreadA).toHaveLength(0);
+
+      // 独立 Worker 使用首张回执作根，后续派单回复到该话题。
+      const args = { workspace_id: 'ws-demo-app', title: '独立测试', prompt: '验证独立话题' };
+      const before = host.agents.size;
+      await expect(
+        host.invokeTool(
+          'worker_create',
+          { ...args, message_id: 'om_root_thread_A' },
+          dispatchSessionId,
+        ),
+      ).rejects.toThrow(workerA.workerId);
+      expect(host.agents.size).toBe(before);
+      const nextRoot = `om_cross_card_${sentSeq + 1}`;
+      const independent = (await host.invokeTool('worker_create', args, dispatchSessionId)) as {
+        workerId: string;
+      };
+      await waitUntil(
+        async () =>
+          (await readTaskState(dispatchWorkspaceRoot)).tasks.some(
+            (t) => t.id === independent.workerId && t.rootMessageId === nextRoot,
+          ),
+        'receipt root persisted',
+      );
+      expect(sentCards.at(-1)?.argv).toContain('+messages-send');
+      await host.invokeTool(
+        'worker_send',
+        { worker_id: independent.workerId, text: '跟进' },
+        dispatchSessionId,
+      );
+      await waitUntil(
+        () => replyTargetOf(sentCards.at(-1)!.argv) === nextRoot,
+        'follow-up routed to receipt',
+      );
+
+      // 运行时 errors 日志零异常
+      const logDir = path.join(dispatchWorkspaceRoot, '.lark-bridge-logs');
+      if (existsSync(logDir)) {
+        const errorLogs = readdirSync(logDir).filter((f) => f.startsWith('errors-'));
+        for (const file of errorLogs) {
+          const content = readFileSync(path.join(logDir, file), 'utf8').trim();
+          expect(content).toBe('');
+        }
+      }
+    } finally {
+      await host.dispose();
+    }
+  }, 20_000);
 });

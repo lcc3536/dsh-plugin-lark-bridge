@@ -86,6 +86,29 @@ afterEach(async () => {
 });
 
 describe('lark-super-agent notes', { timeout: 30000 }, () => {
+  it('拒绝复用活跃 Worker 的根或追加消息；回执根只能写入一次', async () => {
+    const store = new NotesStore(await temporaryDirectory());
+    const input = { title: '测试', workspaceId: null, cwd: '/work', message: { text: '开始' } };
+    const { taskId } = await store.createTask({
+      ...input,
+      sessionId: 'a',
+      rootMessageId: 'om_root',
+    });
+    await store.updateTask({ taskId, addMessage: { text: '继续', messageId: 'om_more' } });
+    for (const messageId of ['om_root', 'om_more']) {
+      await expect(
+        store.createTask({ ...input, sessionId: 'b', message: { text: '冲突', messageId } }),
+      ).rejects.toThrow(taskId);
+    }
+    const second = await store.createTask({ ...input, sessionId: 'b' });
+    await expect(store.updateTask({ ...second, rootMessageId: 'om_root' })).rejects.toThrow(taskId);
+    await store.updateTask({ ...second, rootMessageId: 'om_card' });
+    await expect(store.updateTask({ ...second, rootMessageId: 'om_other' })).rejects.toThrow(
+      'om_card',
+    );
+    expect((await store.listTasks()).map((t) => t.rootMessageId)).toEqual(['om_root', 'om_card']);
+  });
+
   it('创建任务写入会话、工作目录与首条消息', async () => {
     const root = await temporaryDirectory();
     const store = new NotesStore(root);

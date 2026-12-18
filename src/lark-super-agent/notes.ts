@@ -364,6 +364,16 @@ const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 
 /** 任务与工作区笔记存储。所有公开写操作都包含一次限定路径 git 提交。 */
 export class NotesStore {
+  static assertRootAvailable(tasks: readonly Task[], messageId: string, except?: string): void {
+    const owner = tasks.find(
+      (task) =>
+        task.id !== except &&
+        (task.rootMessageId === messageId ||
+          task.messages.some((message) => message.messageId === messageId)),
+    );
+    if (owner) throw new Error(`message_id ${messageId} already belongs to Worker ${owner.id}`);
+  }
+
   readonly root: string;
   private readonly now: () => Date;
   private readonly taskId: (date: Date) => string;
@@ -391,6 +401,7 @@ export class NotesStore {
         typeof rawRoot === 'string' && rawRoot.trim() !== ''
           ? validateLine(rawRoot, 'root message id')
           : undefined;
+      if (rootMessageId !== undefined) NotesStore.assertRootAvailable(state.tasks, rootMessageId);
       const threadId =
         typeof input.threadId === 'string' && input.threadId.trim() !== ''
           ? validateLine(input.threadId, 'thread id')
@@ -424,6 +435,7 @@ export class NotesStore {
       input.status === undefined &&
       input.addMessage === undefined &&
       input.title === undefined &&
+      input.rootMessageId === undefined &&
       input.threadId === undefined &&
       input.turns === undefined &&
       input.cumulativeCostCny === undefined &&
@@ -443,6 +455,14 @@ export class NotesStore {
         !TRANSITIONS[task.status].includes(input.status)
       ) {
         throw new Error(`invalid task status transition: ${task.status} -> ${input.status}`);
+      }
+      if (input.rootMessageId !== undefined) {
+        const root = validateLine(input.rootMessageId, 'root message id');
+        if (task.rootMessageId !== undefined && task.rootMessageId !== root) {
+          throw new Error('Worker already bound to ' + task.rootMessageId);
+        }
+        NotesStore.assertRootAvailable(state.tasks, root, task.id);
+        task.rootMessageId = root;
       }
       if (input.title !== undefined) task.title = validateLine(input.title, 'task title');
       if (input.threadId !== undefined) task.threadId = validateLine(input.threadId, 'thread id');

@@ -169,7 +169,7 @@ export function buildWorkerCreateTool(deps: WorkerCreateDeps): ToolDefinition {
       message_id: {
         type: 'string',
         description:
-          '触发该 Worker 的最新一条用户消息 message_id（同批多条取最后一条；仅当消息自带 thread_id、处于未绑定话题内时传 root_id），用于绑定 1 Worker = 1 Thread。',
+          '触发该 Worker 的最新一条用户消息 message_id（同批多条取最后一条；仅当消息自带 thread_id、处于未绑定话题内时传 root_id），已占用的消息会被拒绝。省略时用派单回执建立独立话题。',
       },
       provider: {
         type: 'string',
@@ -204,7 +204,8 @@ export function buildWorkerCreateTool(deps: WorkerCreateDeps): ToolDefinition {
       const workspaceId = typeof args.workspace_id === 'string' ? args.workspace_id.trim() : '';
       if (workspaceId === '') throw new ToolArgsError(['workspace_id must not be empty']);
       const explicit = modelSelectionOf(args.provider, args.model, args.effort);
-      await service.assertDispatchable(workspaceId);
+      const messageId = typeof args.message_id === 'string' ? args.message_id.trim() : '';
+      await service.assertDispatchable(workspaceId, messageId);
 
       const configuredPreset = service.taskPreset();
       const agentPreset = await availablePreset(reads, configuredPreset);
@@ -259,7 +260,6 @@ export function buildWorkerCreateTool(deps: WorkerCreateDeps): ToolDefinition {
         );
       }
 
-      const messageId = typeof args.message_id === 'string' ? args.message_id.trim() : '';
       const fallbackCwd = exec.agent?.session.header.cwd;
       let workerId: string;
       try {

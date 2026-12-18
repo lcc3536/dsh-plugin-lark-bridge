@@ -647,6 +647,11 @@ export function apply(ctx: Context, config?: unknown): void {
                 getCli: () => cli,
                 getOwner: () => auth.current.ownerOpenId,
                 resolveTask: (id) => resolveTask(id),
+                bindRoot: async (taskId, rootMessageId) => {
+                  const service = ctx.get('larkSuperAgent') as LarkSuperAgentService | undefined;
+                  if (!service) throw new Error('larkSuperAgent unavailable');
+                  await service.updateTask({ taskId, rootMessageId });
+                },
                 onCardSent: (messageId, meta) => cardIndex.record(messageId, meta),
               },
               receipt,

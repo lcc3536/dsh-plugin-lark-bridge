@@ -50,7 +50,7 @@ export interface Task {
   deliveredReportIds: string[];
   messages: TaskMessage[];
   /** 触发该任务的飞书私聊根消息 message_id（用于 P2P Thread 长期挂载）。 */
-  readonly rootMessageId?: string;
+  rootMessageId?: string;
   /** 飞书 P2P Thread 标识（omt_xxx）；首次收到 Thread 内回复时回写。 */
   threadId?: string;
   /** 累计执行轮次（跨重启/唤醒保留）。 */
@@ -90,6 +90,7 @@ export interface UpdateTaskInput {
   taskId: string;
   status?: TaskStatus;
   title?: string;
+  rootMessageId?: string;
   addMessage?: { text: string; messageId?: string };
   threadId?: string;
   turns?: number;
@@ -181,7 +182,7 @@ export interface LarkSuperAgentService {
   /** 设置接管后的补发入口；由被管理会话能力在加载时设置。 */
   setTakeoverReporter(reporter: TakeoverReporter): void;
   /** 校验工作区可派发：已在宿主注册且已有工作区笔记。 */
-  assertDispatchable(workspaceId: string): Promise<void>;
+  assertDispatchable(workspaceId: string, messageId?: string): Promise<void>;
   /** 为一个已有会话建立任务，使其成为被管理会话。 */
   manageSession(
     sessionId: string,

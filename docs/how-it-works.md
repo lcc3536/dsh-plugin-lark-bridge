@@ -1,5 +1,9 @@
 # 工作机制
 
+## Worker 话题绑定
+
+`worker_create` 在创建会话前检查活跃任务的 `rootMessageId` 和 `messages[].messageId`，写入台账时在串行队列中复查。省略 `message_id` 时，首张外发回执的消息 ID 写入 `rootMessageId`，后续分片和转交回执沿用该根。已有根只能原值写入。
+
 ## 组成
 
 | 文件 | 作用 |

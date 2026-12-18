@@ -107,7 +107,7 @@ describe('worker_create 契约与主流程', () => {
       },
       exec,
     );
-    expect(service.assertDispatchable).toHaveBeenCalledWith('ws-general');
+    expect(service.assertDispatchable).toHaveBeenCalledWith('ws-general', 'om_root_1');
     expect(sessionController.create).toHaveBeenCalledWith({ workspaceId: 'ws-general' });
     expect(service.createTask).toHaveBeenCalledWith({
       title: '排查日志（规范）',

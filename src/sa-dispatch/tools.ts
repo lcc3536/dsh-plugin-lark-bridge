@@ -194,7 +194,11 @@ export function buildWorkerSendTool(deps: {
         description: '目标 Worker 的 id（含已归档，将自动恢复）。',
       },
       text: { type: 'string', required: true, description: '发给该 Worker 的指令或回复正文。' },
-      message_id: { type: 'string', description: '可选：来源飞书消息 message_id。' },
+      message_id: {
+        type: 'string',
+        description:
+          '可选：同话题内来源飞书消息 message_id（仅用于台账关联）；跨话题联动派发给其他 Worker 时请省略 message_id，避免混入其他话题消息标识。',
+      },
       thread_id: {
         type: 'string',
         description: '可选：飞书 P2P Thread 标识（omt_xxx），用于唤醒归档 Worker 时补写话题映射。',

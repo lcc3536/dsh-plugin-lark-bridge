@@ -29,6 +29,7 @@ export interface DispatchReceiptDeps {
   readonly getCli: () => LarkCli;
   readonly getOwner: () => string | undefined;
   readonly resolveTask?: (workerId: string) => Promise<ResolvedTask>;
+  readonly bindRoot?: (taskId: string, messageId: string) => Promise<void>;
   readonly onCardSent?: (
     messageId: string,
     meta: { readonly summary: string; readonly taskId?: string; readonly taskTitle?: string },
@@ -77,7 +78,9 @@ export function extractDispatchReceipt(
     nonEmptyStr(args['reasoning_effort']) ??
     observedEffort;
   const agentPreset = nonEmptyStr(value['agentPreset']);
-  const replyTo = nonEmptyStr(args['message_id']);
+  // `worker_send` 的自动派单回执必须严格投递到目标 worker 自身绑定的 Thread（1 Worker = 1 Thread），
+  // 绝不能沿用调用方传入的 `message_id`（跨话题联动派发时该 message_id 属于来源话题）。
+  const replyTo = toolName === 'worker_create' ? nonEmptyStr(args['message_id']) : undefined;
   const restored = value['restored'] === true;
 
   return {
@@ -151,8 +154,12 @@ export async function sendDispatchReceipt(
       : {}),
   };
 
-  const replyTo = enriched.replyTo ?? resolved?.rootMessageId;
-  const inThread = replyTo !== undefined;
+  // `worker_send` 强制以目标 worker 绑定的 rootMessageId 为唯一 Thread 投递目标，
+  // 忽略任何外部传入的 replyTo，杜绝跨话题派发把回执投进其他 Worker 的 Thread。
+  let replyTo =
+    enriched.kind === 'send'
+      ? resolved?.rootMessageId
+      : (resolved?.rootMessageId ?? enriched.replyTo);
   const cards = buildDispatchReceiptCards(enriched, metrics);
   const summary = receiptSummaryOf(enriched);
   const baseKey = `lark-receipt-${randomUUID()}`;
@@ -160,7 +167,7 @@ export async function sendDispatchReceipt(
   for (const [index, card] of cards.entries()) {
     const target = replyTo === undefined ? ['--user-id', owner] : ['--message-id', replyTo];
     const command = replyTo === undefined ? '+messages-send' : '+messages-reply';
-    const threadFlag = inThread ? ['--reply-in-thread'] : [];
+    const threadFlag = replyTo !== undefined ? ['--reply-in-thread'] : [];
     const argv = [
       'im',
       command,
@@ -178,6 +185,11 @@ export async function sendDispatchReceipt(
     const value = await deps.getCli().json(argv, { input: JSON.stringify(card) });
     const data = asRecord(value);
     const id = nonEmptyStr(data?.['message_id']);
+    if (enriched.kind === 'create' && replyTo === undefined) {
+      if (id === undefined) throw new Error('dispatch receipt missing message_id');
+      await deps.bindRoot?.(enriched.workerId, id);
+      replyTo = id;
+    }
     if (id !== undefined) {
       try {
         await deps.onCardSent?.(id, {

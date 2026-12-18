@@ -300,12 +300,14 @@ export class SuperAgentService implements LarkSuperAgentService {
   }
 
   /** 校验工作区可派发：已在宿主注册且已有工作区笔记。 */
-  async assertDispatchable(workspaceId: string): Promise<void> {
+  async assertDispatchable(workspaceId: string, messageId?: string): Promise<void> {
     this.registeredWorkspace(workspaceId);
-    const notes = await this.notes(await this.storageRoot()).listWorkspaces();
+    const store = this.notes(await this.storageRoot());
+    const notes = await store.listWorkspaces();
     if (!notes.some((note) => note.workspaceId === workspaceId)) {
       throw new Error(`workspace ${workspaceId} has no note in workspaces.json`);
     }
+    if (messageId) NotesStore.assertRootAvailable(await store.listTasks(), messageId);
   }
 
   /** 为一个已有会话建立任务；已管理或不存在时返回错误。 */

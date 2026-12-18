@@ -233,6 +233,13 @@ describe('worker_send', () => {
   it('一步完成台账落库与投递，校验空参数、缺失 worker 与投递异常', async () => {
     const host = mount();
     const def = tool(host.tools, 'worker_send');
+    const messageIdDesc = (
+      def.parameters as {
+        properties?: { message_id?: { description?: string } };
+      }
+    ).properties?.message_id?.description;
+    expect(messageIdDesc).toContain('跨话题');
+    expect(messageIdDesc).toContain('省略');
     const res = await def.execute(
       { worker_id: 'task-1', text: '继续补充单测', message_id: 'om_2' },
       host.exec,
